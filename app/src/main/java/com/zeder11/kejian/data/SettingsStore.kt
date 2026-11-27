@@ -76,6 +76,23 @@ data class EcardSessionCache(
     val autoSyncPaused: Boolean = false
 )
 
+internal data class UpdatePreferences(
+    val autoCheckEnabled: Boolean,
+    val lastCheckedAtMs: Long,
+    val ignoredVersion: String
+)
+
+internal fun shouldAutoCheckUpdate(
+    enabled: Boolean,
+    lastCheckedAtMs: Long,
+    nowMs: Long,
+    minIntervalMs: Long = 24L * 60 * 60 * 1_000
+): Boolean {
+    if (!enabled || nowMs <= 0L) return false
+    if (lastCheckedAtMs <= 0L || lastCheckedAtMs > nowMs) return true
+    return nowMs - lastCheckedAtMs >= minIntervalMs
+}
+
 class SettingsStore(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -124,6 +141,27 @@ class SettingsStore(private val context: Context) {
             runCatching { json.decodeFromString(AppearanceSettings.serializer(), raw) }.getOrNull()
         } ?: AppearanceSettings()
     }
+
+    internal val updatePreferences: Flow<UpdatePreferences> =
+        context.settingsDataStore.data.map { it.toUpdatePreferences() }
+
+    internal suspend fun setAutoCheckUpdateEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_CHECK_UPDATE_ENABLED] = enabled }
+    }
+
+    internal suspend fun recordUpdateCheck(timeMs: Long): UpdatePreferences =
+        context.settingsDataStore.edit { it[Keys.LAST_UPDATE_CHECK_AT_MS] = timeMs }.toUpdatePreferences()
+
+    internal suspend fun setIgnoredUpdateVersion(versionName: String) {
+        context.settingsDataStore.edit { it[Keys.IGNORED_UPDATE_VERSION] = versionName }
+    }
+
+    private fun Preferences.toUpdatePreferences(): UpdatePreferences =
+        UpdatePreferences(
+            autoCheckEnabled = this[Keys.AUTO_CHECK_UPDATE_ENABLED] ?: true,
+            lastCheckedAtMs = this[Keys.LAST_UPDATE_CHECK_AT_MS] ?: 0L,
+            ignoredVersion = this[Keys.IGNORED_UPDATE_VERSION].orEmpty()
+        )
 
     suspend fun saveSettings(value: SemesterSettings) {
         context.settingsDataStore.edit { p ->
@@ -330,6 +368,9 @@ class SettingsStore(private val context: Context) {
         val ALARM_CLOCK_MODE: Preferences.Key<Boolean> = booleanPreferencesKey("alarm_clock_mode")
         val CAMPUS_PROFILE: Preferences.Key<String> = stringPreferencesKey("campus_profile")
         val APPEARANCE_SETTINGS: Preferences.Key<String> = stringPreferencesKey("appearance_settings")
+        val AUTO_CHECK_UPDATE_ENABLED = booleanPreferencesKey("auto_check_update_enabled")
+        val LAST_UPDATE_CHECK_AT_MS = longPreferencesKey("last_update_check_at_ms")
+        val IGNORED_UPDATE_VERSION = stringPreferencesKey("ignored_update_version")
     }
 
     companion object {
