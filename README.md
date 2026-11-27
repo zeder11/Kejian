@@ -4,12 +4,12 @@
 
 **专为上海应用技术大学（SIT）同学打造的纯本地、无广告 Android 原生课表与校园助手**
 
-![Version](https://img.shields.io/badge/Version-v0.7.4-174e4b)
+![Version](https://img.shields.io/badge/Version-v1.0.0-174e4b)
 ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-2e7d5b)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue)
 
-**[前往 Releases 下载安装包](https://github.com/zeder11/KeJian/releases) · [功能总览](#核心功能) · [隐私与免责声明](#隐私与免责声明)**
+**[前往 Releases 下载安装包](https://github.com/zeder11/Kejian/releases) · [功能总览](#核心功能) · [隐私与免责声明](#隐私与免责声明)**
 
 </div>
 
@@ -43,23 +43,24 @@
 - **三套互补桌面小组件**：`4×2` 今日焦点（含快捷付款码角标）、`今日课程清单`（可滚动查看今日全天课程与考试）与 `本周课表网格`（智能 5/7 列，支持 45%–100% 背景透明度调节及 Android 12+ 动态取色）。
 - **14 天预排与准时提醒**：支持课前与考前通知提醒、锁屏/强提醒闹钟通道及 14 天滚动续排（附省电白名单指引）。
 
-### 4. 导出、分享与本地数据主权
+### 4. 导出、备份与轻量检查更新
 - **导出与分享**：支持周课表高清 PNG 长图导出（自动附带网格略去的多余详情）、标准 `.ics` 日历导出（可导入手机系统日历）及 CSV 导入导出。
-- **学期归档与备份**：换学期时可将旧课表完整封存只读回看；支持整表加密前/后 JSON 备份与预览式恢复。
+- **学期归档与备份**：换学期时可将旧课表完整封存只读回看；支持整表 JSON 备份与预览式恢复。
+- **轻量检查更新**：在「我的」页可手动检查 GitHub Releases 新版本（支持启动时每 24 小时静默检查与忽略指定版本，跳转浏览器下载，无后台轮询且不申请安装敏感权限）。
 
 ## 安装与使用
 
-1. 前往本仓库 [Releases 页面](https://github.com/zeder11/KeJian/releases) 下载最新的 `KeJian-v0.7.4-release.apk`（支持 Android 8.0 及以上系统）。
-2. 如果你手机上此前已安装通过学校内部渠道获取的同签名分享/正式版，可直接覆盖升级；Debug 与 Release 签名不同，切换前请先在「我的 → 数据与备份」导出 JSON 备份。
+1. 前往本仓库 [Releases 页面](https://github.com/zeder11/Kejian/releases) 下载最新的 `KeJian-v1.0.0-release.apk`（支持 Android 8.0 及以上系统）。
+2. 如果你手机上此前已安装过同签名的旧版正式 APK，可直接覆盖升级；Debug 与 Release 签名不同，切换前请先在「我的 → 数据与备份」导出 JSON 备份。
 3. **校园网提示**：校内正方教务与学工系统受学校内网策略限制，离校使用时需先连接学校 **EasyConnect VPN**；统一身份认证或登录异常时，按引导提示点「查看网页」完成认证即可恢复同步。
 
 ## 本地编译（Android Studio / Gradle）
 
-仓库内置完整 Gradle Wrapper 与 Room schema（`app/schemas/`），克隆后无需任何额外私有配置即可直接编译分享版或运行全部单测：
+仓库内置完整 Gradle Wrapper 与 Room schema（`app/schemas/`），克隆后无需任何额外私有配置即可直接编译正式版或运行全部单测：
 
 ```bash
-git clone https://github.com/zeder11/KeJian.git
-cd KeJian
+git clone https://github.com/zeder11/Kejian.git
+cd Kejian
 
 # 运行 JVM 单元测试（不依赖本地密钥）
 ./gradlew :app:testDebugUnitTest
@@ -76,7 +77,7 @@ cd KeJian
 - **语言与界面**：Kotlin 1.9 + Jetpack Compose (Material 3) + AndroidX Glance/AppWidget
 - **本地存储**：Room (SQLite, schema v9 含完整迁移测试) + Preferences DataStore
 - **网页托管同步**：Android WebView + `WebViewCompat.addWebMessageListener` + 原生 JS 桥接
-- **工程质量**：`140+` 条 JVM 单元测试 + Compose / Room 仪器测试 + Release Lint
+- **工程质量**：`150+` 条 JVM 单元测试 + Compose / Room 仪器测试 + Release Lint
 
 ## 隐私与免责声明
 
