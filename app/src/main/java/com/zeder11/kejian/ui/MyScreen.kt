@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.FileUpload
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -53,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -73,6 +75,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import com.zeder11.kejian.BuildConfig
+import com.zeder11.kejian.data.AppUpdateChecker
 import com.zeder11.kejian.data.BackgroundImageStorage
 import com.zeder11.kejian.data.BackgroundScope
 import com.zeder11.kejian.data.CourseKind
@@ -112,6 +115,8 @@ fun MyScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val checkingUpdate by viewModel.checkingUpdate.collectAsState()
+    val autoCheckUpdateEnabled by viewModel.autoCheckUpdateEnabled.collectAsState()
     var confirmClear by remember { mutableStateOf(false) }
     var confirmSample by remember { mutableStateOf(false) }
     var csvPreview by remember { mutableStateOf<CsvImportPreview?>(null) }
@@ -326,18 +331,50 @@ fun MyScreen(
             }
         }
         item {
-            val editionLabel = if (EcardPaymentCodeClient.hasKey()) "自用版" else "分享版"
-            Column(Modifier.padding(horizontal = 4.dp, vertical = 10.dp)) {
+            val editionSuffix = if (EcardPaymentCodeClient.hasKey()) " · 自用版" else ""
+            Column(
+                modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Text(
-                    "课间 ${BuildConfig.VERSION_NAME} · $buildType · $editionLabel",
+                    "课间 ${BuildConfig.VERSION_NAME} · $buildType$editionSuffix",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    "原生安卓 · 无广告 · 仅校园门户主动访问校园与自定义网页，日常数据离线保存于本机。\n支持课前与考前提醒、调休补课、桌面小组件、SIT 教务同步、成绩绩点与校园卡电费管理。",
+                    "原生安卓 · 无广告 · 日常数据离线保存于本机。\n支持课前与考前提醒、调休补课、桌面小组件、SIT 教务同步、成绩绩点与校园卡电费管理。",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text("启动时每日自动检查更新", modifier = Modifier.weight(1f))
+                    Switch(
+                        checked = autoCheckUpdateEnabled,
+                        onCheckedChange = { viewModel.setAutoCheckUpdateEnabled(it, message) },
+                        modifier = Modifier.semantics { contentDescription = "启动时每日自动检查更新" }
+                    )
+                }
+                OutlinedButton(
+                    onClick = { viewModel.checkForUpdates(manual = true, onMessage = message) },
+                    enabled = !checkingUpdate
+                ) {
+                    if (checkingUpdate) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(if (checkingUpdate) "正在检查更新…" else "检查更新")
+                }
+                TextButton(onClick = {
+                    if (!openAppUpdateUrl(context, AppUpdateChecker.GITHUB_RELEASES_PAGE)) {
+                        message("无法打开浏览器，请安装或启用浏览器后重试。")
+                    }
+                }) {
+                    Text("前往 GitHub Releases")
+                }
             }
         }
     }

@@ -6,7 +6,10 @@ import android.util.Log
 import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.zeder11.kejian.BuildConfig
 import com.zeder11.kejian.KeJianApplication
+import com.zeder11.kejian.data.AppUpdateChecker
+import com.zeder11.kejian.data.AppUpdateInfo
 import com.zeder11.kejian.data.AppearanceSettings
 import com.zeder11.kejian.data.ArchivedSemesterEntity
 import com.zeder11.kejian.data.ArchivedSemesterPayload
@@ -45,7 +48,9 @@ import com.zeder11.kejian.data.SemesterSettings
 import com.zeder11.kejian.data.SessionEntity
 import com.zeder11.kejian.data.SessionExceptionEntity
 import com.zeder11.kejian.data.SitPortalUrls
+import com.zeder11.kejian.data.UpdateCheckOutcome
 import com.zeder11.kejian.data.WeekType
+import com.zeder11.kejian.data.shouldAutoCheckUpdate
 import com.zeder11.kejian.logic.CampusLogic
 import com.zeder11.kejian.logic.ExamReminderEvent
 import com.zeder11.kejian.logic.ReminderEvent
@@ -69,8 +74,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -251,6 +258,7 @@ data class EcardSyncSummary(
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as KeJianApplication
     private val repository: ScheduleRepository = app.repository
+    private val settingsStore = app.settingsStore
     private val navigation = MutableStateFlow(NavigationState())
     private val initializedFlow = MutableStateFlow(false)
     private val reminderRefreshTick = MutableStateFlow(0L)
@@ -259,6 +267,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val ecardSyncNoticeFlow = MutableStateFlow<EcardSyncNotice?>(null)
     val ecardSyncNotice: StateFlow<EcardSyncNotice?> = ecardSyncNoticeFlow.asStateFlow()
     private var lastAutoEcardSyncAtMs = 0L
+    private var startupUpdateCheckStarted = false
+    private val checkingUpdateFlow = MutableStateFlow(false)
+    internal val checkingUpdate = checkingUpdateFlow.asStateFlow()
+    private val availableUpdateFlow = MutableStateFlow<AppUpdateInfo?>(null)
+    internal val availableUpdate = availableUpdateFlow.asStateFlow()
+    internal val autoCheckUpdateEnabled = settingsStore.updatePreferences
+        .map { it.autoCheckEnabled }
+        .catch { if (it is IOException) emit(false) else throw it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), true)
 
     private val snapshotFlow = combine(
         repository.courses,
@@ -388,6 +405,71 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTab(tab: Int) { navigation.value = navigation.value.copy(tab = tab) }
+
+    internal fun startAutomaticUpdateCheck() {
+        if (startupUpdateCheckStarted) return
+        startupUpdateCheckStarted = true
+        checkForUpdates(manual = false)
+    }
+
+    internal fun checkForUpdates(manual: Boolean, onMessage: (String) -> Unit = {}) {
+        if (!checkingUpdateFlow.compareAndSet(expect = false, update = true)) return
+        viewModelScope.launch {
+            try {
+                if (!manual) {
+                    val prefs = settingsStore.updatePreferences.first()
+                    if (!shouldAutoCheckUpdate(prefs.autoCheckEnabled, prefs.lastCheckedAtMs, System.currentTimeMillis())) {
+                        return@launch
+                    }
+                }
+                when (val outcome = AppUpdateChecker.fetchLatestRelease(BuildConfig.VERSION_NAME)) {
+                    UpdateCheckOutcome.UpToDate -> {
+                        settingsStore.recordUpdateCheck(System.currentTimeMillis())
+                        if (manual) onMessage("当前已是最新版 v${BuildConfig.VERSION_NAME}")
+                    }
+                    is UpdateCheckOutcome.UpdateAvailable -> {
+                        val prefs = settingsStore.recordUpdateCheck(System.currentTimeMillis())
+                        if ((manual || prefs.autoCheckEnabled) &&
+                            AppUpdateChecker.shouldPromptForUpdate(outcome.info.versionName, prefs.ignoredVersion, manual)
+                        ) {
+                            availableUpdateFlow.value = outcome.info
+                        }
+                    }
+                    is UpdateCheckOutcome.Error -> if (manual) onMessage(outcome.message)
+                }
+            } catch (_: IOException) {
+                if (manual) onMessage("无法读取或保存更新设置，请稍后再试。")
+            } finally {
+                checkingUpdateFlow.value = false
+            }
+        }
+    }
+
+    internal fun ignoreUpdateVersion(versionName: String, onMessage: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                settingsStore.setIgnoredUpdateVersion(versionName)
+                if (availableUpdateFlow.value?.versionName == versionName) dismissUpdateDialog()
+            } catch (_: IOException) {
+                onMessage("无法保存忽略设置，请稍后再试。")
+            }
+        }
+    }
+
+    internal fun dismissUpdateDialog() {
+        availableUpdateFlow.value = null
+    }
+
+    internal fun setAutoCheckUpdateEnabled(enabled: Boolean, onMessage: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                settingsStore.setAutoCheckUpdateEnabled(enabled)
+            } catch (_: IOException) {
+                onMessage("无法保存自动检查设置，请稍后再试。")
+            }
+        }
+    }
+
     fun selectWeek(week: Int) { navigation.value = navigation.value.copy(selectedWeek = week) }
     fun openCurrentWeekTab() {
         navigation.value = NavigationState(

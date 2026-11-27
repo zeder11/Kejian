@@ -58,6 +58,7 @@ import com.zeder11.kejian.reminder.ReminderScheduler
 import com.zeder11.kejian.sit.EcardPaymentCodeClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -77,6 +78,7 @@ fun AppRoot(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val state by viewModel.state.collectAsState()
+    val availableUpdate by viewModel.availableUpdate.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -108,6 +110,11 @@ fun AppRoot(
     var gradeEditorVisible by remember { mutableStateOf(false) }
     var editingGrade by remember { mutableStateOf<GradeEntity?>(null) }
     var editingActivity by remember { mutableStateOf<CampusActivityEntity?>(null) }
+
+    LaunchedEffect(viewModel, lifecycleOwner) {
+        lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
+        viewModel.startAutomaticUpdateCheck()
+    }
 
     LaunchedEffect(initialShortcutUrl) {
         if (!initialShortcutUrl.isNullOrBlank()) {
@@ -529,5 +536,25 @@ fun AppRoot(
             }
         )
     }
+    }
+
+    if (!state.loading && !payCodeDialogVisible && portalInitialUrl == null &&
+        !editorVisible && detailRequest == null && !examEditorVisible && !overrideManagerVisible &&
+        !gradeEditorVisible && editingActivity == null
+    ) {
+        availableUpdate?.let { info ->
+            AppUpdateDialog(
+                info = info,
+                onIgnore = { viewModel.ignoreUpdateVersion(info.versionName, message) },
+                onDismiss = viewModel::dismissUpdateDialog,
+                onDownload = {
+                    val opened = openAppUpdateUrl(context, info.apkDownloadUrl ?: info.releasePageUrl)
+                    viewModel.dismissUpdateDialog()
+                    if (!opened) {
+                        message("无法打开浏览器，请安装或启用浏览器后重试。")
+                    }
+                }
+            )
+        }
     }
 }
