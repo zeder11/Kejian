@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">课间</string>
+    <string name="widget_label">课间 · 今日焦点</string>
+    <string name="widget_description">查看本周教学周、当前或下一节课、调休与考试倒计时</string>
+    <string name="widget_today_list_label">课间 · 今日课程清单</string>
+    <string name="widget_today_list_description">在桌面直接滚动查看今日全部课程、教室与考试安排</string>
+    <string name="widget_today_list_default_summary">今日课程</string>
+    <string name="widget_today_list_empty_default">今天没有排课，打开课间查看完整课表</string>
+    <string name="widget_week_grid_label">课间 · 本周课表</string>
+    <string name="widget_week_grid_description">在桌面以周课表网格查看本周全部课程，并高亮今日列</string>
+    <string name="widget_week_grid_default_title">第 1 周 · 本周课表</string>
+    <string name="widget_week_grid_desc">本周课程网格视图</string>
+    <string name="widget_week_grid_empty_default">还没有课程，点击打开课间导入或添加</string>
+    <string name="widget_default_eyebrow">第 1 周 · 周一</string>
+    <string name="widget_default_badge">下一节</string>
+    <string name="widget_default_title">今日课程已结束</string>
+    <string name="widget_default_meta">打开课间查看完整周课表</string>
+    <string name="shortcut_qr_short">付款码</string>
+    <string name="shortcut_qr_long">校园卡动态付款码</string>
+    <string name="widget_pay_qr_desc">打开校园卡付款码</string>
+</resources>

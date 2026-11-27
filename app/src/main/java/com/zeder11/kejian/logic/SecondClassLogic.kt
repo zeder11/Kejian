@@ -1,0 +1,242 @@
+package com.zeder11.kejian.logic
+
+import com.zeder11.kejian.data.CampusActivityEntity
+import com.zeder11.kejian.data.CampusActivityStatus
+import com.zeder11.kejian.data.SecondClassCategory
+import com.zeder11.kejian.data.SecondClassCategoryRule
+import com.zeder11.kejian.data.SecondClassConfig
+import com.zeder11.kejian.data.SecondClassRecordEntity
+import com.zeder11.kejian.data.SecondClassRecordStatus
+import com.zeder11.kejian.data.SecondClassRubric
+import com.zeder11.kejian.data.SecondClassSubItemRule
+import com.zeder11.kejian.data.SecondClassSummarySnapshot
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.time.LocalDate
+import java.time.LocalTime
+
+data class ActivityTimeWindow(
+    val date: LocalDate,
+    val start: LocalTime,
+    val end: LocalTime
+)
+
+data class SecondClassSubItemProgress(
+    val rule: SecondClassSubItemRule,
+    val schoolScaled: Int?,
+    val estimatedScaled: Int,
+    val floorGapScaled: Int,
+    val meetsFloor: Boolean
+)
+
+data class SecondClassCategoryProgress(
+    val rule: SecondClassCategoryRule,
+    val schoolScaled: Int?,
+    val estimatedScaled: Int,
+    val certifiedRecordsScaled: Int,
+    val categoryGapScaled: Int,
+    val subItems: List<SecondClassSubItemProgress>,
+    val unmetSubItems: List<SecondClassSubItemProgress>,
+    val meetsCategory: Boolean
+)
+
+data class SecondClassDashboardState(
+    val rubric: SecondClassRubric,
+    val hasSchoolSummary: Boolean,
+    val syncedAt: String,
+    val ownerStudentId: String,
+    val schoolEffectiveCreditsScaled: Int?,
+    val schoolRawScoreScaled: Int?,
+    val totalEstimatedScaled: Int,
+    val totalTargetScaled: Int,
+    val remainingTargetScaled: Int?,
+    val categories: List<SecondClassCategoryProgress>,
+    val allFloorGaps: List<SecondClassSubItemProgress>,
+    val allRequirementsMet: Boolean
+)
+
+object SecondClassLogic {
+    private val HUNDRED = BigDecimal(100)
+
+    /** Parses a non-negative decimal credit string into fixed-point hundredths (e.g. "4.75" -> 475). */
+    fun parseCreditsScaled(raw: String?): Int? {
+        val cleaned = raw?.trim().orEmpty()
+            .replace("学分", "")
+            .replace("分", "")
+            .trim()
+        if (cleaned.isBlank()) return null
+        val decimal = runCatching { BigDecimal(cleaned) }.getOrNull() ?: return null
+        if (decimal < BigDecimal.ZERO || decimal > BigDecimal(1000)) return null
+        return decimal.multiply(HUNDRED).setScale(0, RoundingMode.HALF_UP).toInt()
+    }
+
+    /** Formats fixed-point hundredths with 2 decimals, or "待同步" when absent. */
+    fun formatCredits(scaled: Int?): String {
+        if (scaled == null) return "待同步"
+        val negative = scaled < 0
+        val absValue = kotlin.math.abs(scaled)
+        val whole = absValue / 100
+        val frac = absValue % 100
+        return "${if (negative) "-" else ""}$whole.${frac.toString().padStart(2, '0')}"
+    }
+
+    /** Formats fixed-point hundredths compactly for targets (e.g. 300 -> "3", 180 -> "1.8", 15 -> "0.15"). */
+    fun formatCreditsCompact(scaled: Int): String {
+        val full = formatCredits(scaled)
+        return when {
+            full.endsWith(".00") -> full.removeSuffix(".00")
+            full.endsWith("0") -> full.dropLast(1)
+            else -> full
+        }
+    }
+
+    fun subItemScoreFromSummary(summary: SecondClassSummarySnapshot?, key: String): Int? {
+        if (summary == null) return null
+        return when (key) {
+            "moral_lecture" -> summary.moralLectureScaled
+            "moral_safety" -> summary.moralSafetyScaled
+            "moral_volunteer" -> summary.moralVolunteerScaled
+            "labor_innovation" -> summary.laborInnovationScaled
+            "labor_practice" -> summary.laborPracticeScaled
+            "labor_civilization" -> summary.laborCivilizationScaled
+            "labor_experience" -> summary.laborExperienceScaled
+            else -> null
+        }
+    }
+
+    fun categoryScoreFromSummary(summary: SecondClassSummarySnapshot?, category: SecondClassCategory): Int? {
+        if (summary == null) return null
+        return when (category) {
+            SecondClassCategory.MORAL -> summary.moralTotalScaled
+            SecondClassCategory.LABOR -> summary.laborTotalScaled
+            SecondClassCategory.AESTHETIC -> summary.aestheticTotalScaled
+            SecondClassCategory.HEALTH -> summary.healthTotalScaled
+        }
+    }
+
+    fun subItemOptionsForCategory(category: SecondClassCategory, rubric: SecondClassRubric): List<SecondClassSubItemRule> =
+        rubric.categories.firstOrNull { it.category == category }?.subItems.orEmpty()
+
+    /**
+     * Evaluates dashboard progress while keeping school-certified summary fields verbatim
+     * and strictly separating manual local estimates (never double-counting).
+     */
+    fun evaluate(
+        config: SecondClassConfig,
+        records: List<SecondClassRecordEntity>
+    ): SecondClassDashboardState {
+        val summary = config.summary
+        val rubric = config.rubric
+        val estimatedRecords = records.filter { it.status == SecondClassRecordStatus.ESTIMATED }
+        val certifiedRecords = records.filter { it.status == SecondClassRecordStatus.CERTIFIED }
+
+        val categories = rubric.categories.map { catRule ->
+            val schoolCategoryScaled = categoryScoreFromSummary(summary, catRule.category)
+            val catEstimated = estimatedRecords
+                .filter { it.category == catRule.category }
+                .sumOf { it.creditsScaled }
+            val catCertified = certifiedRecords
+                .filter { it.category == catRule.category }
+                .sumOf { it.creditsScaled }
+
+            val subItems = catRule.subItems.map { subRule ->
+                val schoolSubScaled = subItemScoreFromSummary(summary, subRule.key)
+                val subEstimated = estimatedRecords
+                    .filter {
+                        it.category == catRule.category &&
+                            (it.subCategory == subRule.key || it.subCategory == subRule.label)
+                    }
+                    .sumOf { it.creditsScaled }
+                val floorGap = when {
+                    subRule.floorScaled <= 0 -> 0
+                    schoolSubScaled == null -> subRule.floorScaled
+                    else -> (subRule.floorScaled - schoolSubScaled).coerceAtLeast(0)
+                }
+                val meetsFloor = subRule.floorScaled <= 0 || (schoolSubScaled != null && schoolSubScaled >= subRule.floorScaled)
+                SecondClassSubItemProgress(
+                    rule = subRule,
+                    schoolScaled = schoolSubScaled,
+                    estimatedScaled = subEstimated,
+                    floorGapScaled = floorGap,
+                    meetsFloor = meetsFloor
+                )
+            }
+
+            val unmetSubItems = subItems.filter { !it.meetsFloor }
+            val categoryGap = if (schoolCategoryScaled == null) {
+                catRule.targetScaled.coerceAtLeast(0)
+            } else {
+                (catRule.targetScaled - schoolCategoryScaled).coerceAtLeast(0)
+            }
+            val meetsCategory = schoolCategoryScaled != null &&
+                schoolCategoryScaled >= catRule.targetScaled &&
+                unmetSubItems.isEmpty()
+
+            SecondClassCategoryProgress(
+                rule = catRule,
+                schoolScaled = schoolCategoryScaled,
+                estimatedScaled = catEstimated,
+                certifiedRecordsScaled = catCertified,
+                categoryGapScaled = categoryGap,
+                subItems = subItems,
+                unmetSubItems = unmetSubItems,
+                meetsCategory = meetsCategory
+            )
+        }
+
+        val effectiveScaled = summary?.effectiveCreditsScaled
+        val remainingTarget = effectiveScaled?.let { (rubric.totalTargetScaled - it).coerceAtLeast(0) }
+        val allFloorGaps = categories.flatMap { it.unmetSubItems }
+        val allRequirementsMet = effectiveScaled != null &&
+            effectiveScaled >= rubric.totalTargetScaled &&
+            categories.all { it.meetsCategory }
+
+        return SecondClassDashboardState(
+            rubric = rubric,
+            hasSchoolSummary = summary != null,
+            syncedAt = summary?.syncedAt.orEmpty(),
+            ownerStudentId = summary?.ownerStudentId.orEmpty(),
+            schoolEffectiveCreditsScaled = effectiveScaled,
+            schoolRawScoreScaled = summary?.totalScoreScaled,
+            totalEstimatedScaled = estimatedRecords.sumOf { it.creditsScaled },
+            totalTargetScaled = rubric.totalTargetScaled,
+            remainingTargetScaled = remainingTarget,
+            categories = categories,
+            allFloorGaps = allFloorGaps,
+            allRequirementsMet = allRequirementsMet
+        )
+    }
+
+    fun parseActivityWindow(activity: CampusActivityEntity): ActivityTimeWindow? {
+        val dateStr = activity.date?.trim().orEmpty()
+        val startStr = activity.startTime?.trim().orEmpty()
+        val endStr = activity.endTime?.trim().orEmpty()
+        if (dateStr.isBlank() || startStr.isBlank() || endStr.isBlank()) return null
+        val date = runCatching { LocalDate.parse(dateStr) }.getOrNull() ?: return null
+        val start = runCatching { LocalTime.parse(startStr) }.getOrNull() ?: return null
+        val end = runCatching { LocalTime.parse(endStr) }.getOrNull() ?: return null
+        if (!end.isAfter(start)) return null
+        return ActivityTimeWindow(date = date, start = start, end = end)
+    }
+
+    fun isSchedulable(activity: CampusActivityEntity): Boolean =
+        activity.showInSchedule &&
+            activity.schoolStatus != CampusActivityStatus.CANCELLED &&
+            parseActivityWindow(activity) != null
+
+    /** Splits activities into (pendingArrangement / 待安排, scheduled / 已排期). */
+    fun partitionActivities(
+        activities: List<CampusActivityEntity>
+    ): Pair<List<CampusActivityEntity>, List<CampusActivityEntity>> {
+        val pending = mutableListOf<CampusActivityEntity>()
+        val scheduled = mutableListOf<CampusActivityEntity>()
+        for (activity in activities) {
+            if (parseActivityWindow(activity) == null) {
+                pending += activity
+            } else {
+                scheduled += activity
+            }
+        }
+        return pending to scheduled
+    }
+}

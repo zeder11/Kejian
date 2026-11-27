@@ -1,0 +1,1874 @@
+package com.zeder11.kejian.data
+
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import com.zeder11.kejian.BuildConfig
+import com.zeder11.kejian.logic.CampusLogic
+import com.zeder11.kejian.logic.ScheduleLogic
+import com.zeder11.kejian.sit.EcardFetchStatus
+import com.zeder11.kejian.sit.EcardPaymentCodeClient
+import com.zeder11.kejian.sit.EcardSyncSections
+import com.zeder11.kejian.sit.ParsedAppliedActivities
+import com.zeder11.kejian.sit.ParsedPortalSchedule
+import com.zeder11.kejian.sit.ParsedSecondClassAll
+import com.zeder11.kejian.sit.ParsedSecondClassRecords
+import com.zeder11.kejian.sit.PortalImportImpact
+import com.zeder11.kejian.sit.SecondClassSyncStatus
+import com.zeder11.kejian.sit.SectionSyncOutcome
+import com.zeder11.kejian.sit.SitPortalParser
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.time.DayOfWeek
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.util.Locale
+import java.util.UUID
+
+object BackupCodec {
+    private val json = Json {
+        prettyPrint = true
+        ignoreUnknownKeys = true
+    }
+
+    fun encode(backup: BackupData): String = json.encodeToString(BackupData.serializer(), backup)
+
+    fun decodeAndValidate(rawText: String): BackupData {
+        val backup = json.decodeFromString(BackupData.serializer(), rawText)
+        validate(backup)
+        return backup
+    }
+
+    internal fun encodeAppConfig(settings: SemesterSettings, campusProfile: CampusProfile): AppConfigEntity =
+        AppConfigEntity(
+            id = AppConfigEntity.ACTIVE_ID,
+            semesterSettingsJson = json.encodeToString(SemesterSettings.serializer(), settings),
+            campusProfileJson = json.encodeToString(CampusProfile.serializer(), campusProfile)
+        )
+
+    internal fun decodeSemesterSettings(raw: String): SemesterSettings? =
+        runCatching { json.decodeFromString(SemesterSettings.serializer(), raw) }.getOrNull()
+
+    internal fun decodeCampusProfile(raw: String): CampusProfile? =
+        runCatching { json.decodeFromString(CampusProfile.serializer(), raw) }.getOrNull()
+
+    internal fun encodeSecondClassConfig(config: SecondClassConfig): SecondClassConfigEntity =
+        SecondClassConfigEntity(
+            id = SecondClassConfigEntity.ACTIVE_ID,
+            configJson = json.encodeToString(SecondClassConfig.serializer(), config)
+        )
+
+    internal fun decodeSecondClassConfig(raw: String): SecondClassConfig? =
+        runCatching { json.decodeFromString(SecondClassConfig.serializer(), raw) }.getOrNull()
+
+    fun encodeArchivePayload(payload: ArchivedSemesterPayload): String =
+        json.encodeToString(ArchivedSemesterPayload.serializer(), payload)
+
+    fun decodeArchivePayload(rawText: String): ArchivedSemesterPayload {
+        val payload = json.decodeFromString(ArchivedSemesterPayload.serializer(), rawText)
+        require(payload.formatVersion == 1) { "不支持的历史学期快照格式" }
+        validateScheduleBundle(
+            settings = payload.settings,
+            courses = payload.courses,
+            sessions = payload.sessions,
+            dayOverrides = payload.dayOverrides,
+            sessionExceptions = payload.sessionExceptions,
+            exams = payload.exams,
+            courseTodos = payload.courseTodos
+        )
+        return payload
+    }
+
+    private fun validateScheduleBundle(
+        settings: SemesterSettings,
+        courses: List<CourseEntity>,
+        sessions: List<SessionEntity>,
+        dayOverrides: List<DayOverrideEntity>,
+        sessionExceptions: List<SessionExceptionEntity>,
+        exams: List<ExamEntity>,
+        courseTodos: List<CourseTodoEntity>
+    ) {
+        val ids = courses.map { it.id }
+        require(ids.size == ids.toSet().size) { "备份中有重复的课程编号" }
+        require(courses.all { it.name.isNotBlank() }) { "备份中有空课程名" }
+        courses.forEach { course ->
+            require(course.startWeek in 1..60 && course.endWeek >= course.startWeek) { "课程“${course.name}”周次范围不正确" }
+            require(course.completedTasks >= 0 && course.totalTasks >= 0) { "课程“${course.name}”任务数不能为负数" }
+            if (course.deadlineDate.isNotBlank()) {
+                runCatching { LocalDate.parse(course.deadlineDate) }.getOrElse {
+                    error("课程“${course.name}”截止日期格式不正确")
+                }
+            }
+        }
+        val idSet = ids.toSet()
+        val sessionIds = sessions.map { it.id }
+        require(sessionIds.size == sessionIds.toSet().size) { "备份中有重复的上课时间编号" }
+        val sessionIdSet = sessionIds.toSet()
+        val monday = runCatching { LocalDate.parse(settings.firstWeekMonday) }.getOrElse { error("学期日期格式不正确") }
+        require(monday.dayOfWeek == DayOfWeek.MONDAY) { "学期第一天必须是周一" }
+        require(settings.totalWeeks in 1..60) { "学期总周数不正确" }
+        require(settings.periods.size in 1..20) { "每天节次数不正确" }
+        settings.periods.forEachIndexed { index, period ->
+            require(period.period == index + 1) { "节次编号不连续" }
+            val start = runCatching { LocalTime.parse(period.start) }.getOrElse { error("第 ${index + 1} 节开始时间不正确") }
+            val end = runCatching { LocalTime.parse(period.end) }.getOrElse { error("第 ${index + 1} 节结束时间不正确") }
+            require(end > start) { "第 ${index + 1} 节结束时间必须晚于开始时间" }
+        }
+        sessions.forEach { session ->
+            require(session.courseId in idSet) { "上课时间引用了不存在的课程" }
+            require(session.weekday in 1..7) { "星期数据不正确" }
+            require(session.startPeriod in 1..settings.periods.size && session.endPeriod in session.startPeriod..settings.periods.size) {
+                "课程节次不正确"
+            }
+            require(session.weeks.isNotEmpty() && session.weeks.all { it in 1..settings.totalWeeks }) { "课程周次不正确" }
+            require(ScheduleLogic.effectiveWeeks(session).isNotEmpty()) { "单双周规则过滤后没有任何上课周" }
+        }
+
+        val overrideDates = dayOverrides.map { it.date }
+        require(overrideDates.size == overrideDates.toSet().size) { "备份中有重复的调休日期" }
+        dayOverrides.forEach { ov ->
+            runCatching { LocalDate.parse(ov.date) }.getOrElse { error("调休日期“${ov.date}”格式不正确") }
+            if (ov.type == DayOverrideType.MAKEUP) {
+                require(ov.targetWeek in 1..settings.totalWeeks) { "调休目标周次超出范围" }
+                require(ov.targetWeekday in 1..7) { "调休目标星期不正确" }
+                if (ov.targetDate.isNotBlank()) {
+                    runCatching { LocalDate.parse(ov.targetDate) }.getOrElse { error("调休参考日期格式不正确") }
+                }
+            }
+        }
+
+        val exceptionKeys = sessionExceptions.map { it.date to it.sessionId }
+        require(exceptionKeys.size == exceptionKeys.toSet().size) { "备份中有重复的单次调整记录" }
+        sessionExceptions.forEach { ex ->
+            runCatching { LocalDate.parse(ex.date) }.getOrElse { error("单次调整日期格式不正确") }
+            require(ex.sessionId in sessionIdSet) { "单次调整引用了不存在的上课时间" }
+        }
+
+        val examIds = exams.map { it.id }
+        require(examIds.size == examIds.toSet().size) { "备份中有重复的考试编号" }
+        exams.forEach { exam ->
+            require(exam.title.isNotBlank()) { "备份中有空考试名称" }
+            if (exam.courseId != null) {
+                require(exam.courseId in idSet) { "考试关联了不存在的课程" }
+            }
+            runCatching { LocalDate.parse(exam.date) }.getOrElse { error("考试“${exam.title}”的日期格式不正确") }
+            val start = runCatching { LocalTime.parse(exam.startTime) }.getOrElse { error("考试“${exam.title}”开始时间不正确") }
+            val end = runCatching { LocalTime.parse(exam.endTime) }.getOrElse { error("考试“${exam.title}”结束时间不正确") }
+            require(end > start) { "考试“${exam.title}”结束时间必须晚于开始时间" }
+        }
+
+        val todoIds = courseTodos.map { it.id }
+        require(todoIds.size == todoIds.toSet().size) { "备份中有重复的课程待办" }
+        courseTodos.forEach { todo ->
+            require(todo.courseId in idSet) { "备份中有课程待办对应不到课程：${todo.title}" }
+            require(todo.title.isNotBlank()) { "备份中有空标题的课程待办" }
+            if (todo.dueDate.isNotBlank()) {
+                runCatching { LocalDate.parse(todo.dueDate) }
+                    .getOrElse { error("备份中课程待办截止日期格式不正确：${todo.dueDate}") }
+            }
+        }
+    }
+
+    fun validate(backup: BackupData) {
+        require(backup.schemaVersion in 1..7) { "不支持这个备份版本" }
+        validateScheduleBundle(
+            settings = backup.settings,
+            courses = backup.courses,
+            sessions = backup.sessions,
+            dayOverrides = backup.dayOverrides,
+            sessionExceptions = backup.sessionExceptions,
+            exams = backup.exams,
+            courseTodos = backup.courseTodos
+        )
+
+        val gradeIds = backup.grades.map { it.id }
+        require(gradeIds.size == gradeIds.toSet().size) { "备份中有重复的成绩编号" }
+        backup.grades.forEach { g ->
+            require(g.name.isNotBlank()) { "备份中有空成绩课程名" }
+            require(g.credit >= 0.0 && g.gradePoint >= 0.0) { "成绩“${g.name}”学分或绩点不能为负数" }
+        }
+
+        val cardIds = backup.cardRecords.map { it.id }
+        require(cardIds.size == cardIds.toSet().size) { "备份中有重复的一卡通流水编号" }
+        backup.cardRecords.forEach { rec ->
+            require(rec.title.isNotBlank() && rec.amount >= 0.0) { "一卡通流水记录无效" }
+            runCatching { LocalDateTime.parse(rec.occurredAt) }.getOrElse { error("一卡通流水时间格式不正确") }
+        }
+
+        val readingIds = backup.electricityReadings.map { it.id }
+        require(readingIds.size == readingIds.toSet().size) { "备份中有重复的电费记录编号" }
+        backup.electricityReadings.forEach { r ->
+            require(r.remainingKwh >= 0.0 && r.remainingYuan >= 0.0) { "电费记录不能为负数" }
+            runCatching { LocalDateTime.parse(r.recordedAt) }.getOrElse { error("电费记录时间格式不正确") }
+        }
+
+        backup.campusProfile?.let { profile ->
+            require(profile.cardBalance >= 0.0 && profile.pricePerKwh > 0.0 && profile.lowElectricityKwh >= 0.0) {
+                "校园卡余额、电费单价或预警阈值不正确"
+            }
+        }
+
+        val archivedIds = backup.archivedSemesters.map { it.id }
+        require(archivedIds.size == archivedIds.toSet().size) { "备份中有重复的历史学期编号" }
+        backup.archivedSemesters.forEach { archive ->
+            require(archive.name.isNotBlank()) { "备份中有空名称的历史学期" }
+            val archiveMonday = runCatching { LocalDate.parse(archive.firstWeekMonday) }.getOrElse {
+                error("历史学期“${archive.name}”首周日期格式不正确")
+            }
+            require(archiveMonday.dayOfWeek == DayOfWeek.MONDAY) { "历史学期“${archive.name}”第一天必须是周一" }
+            require(archive.totalWeeks in 1..60 && archive.courseCount >= 0) { "历史学期“${archive.name}”周数或课程数无效" }
+            decodeArchivePayload(archive.snapshotJson)
+        }
+
+        backup.secondClassConfig?.let { cfg ->
+            require(cfg.rubric.totalTargetScaled >= 0) { "第二课堂总目标学分不能为负数" }
+            cfg.rubric.categories.forEach { cat ->
+                require(cat.targetScaled >= 0 && cat.capScaled >= 0) { "第二课堂大类目标或上限不能为负数" }
+                cat.subItems.forEach { sub ->
+                    require(sub.floorScaled >= 0 && sub.capScaled >= 0) { "第二课堂子项底线或上限不能为负数" }
+                }
+            }
+        }
+
+        backup.secondClassRecords?.let { records ->
+            val recIds = records.map { it.id }
+            require(recIds.size == recIds.toSet().size) { "备份中有重复的第二课堂记录编号" }
+            records.forEach { rec ->
+                require(rec.title.isNotBlank()) { "备份中有空标题的第二课堂记录" }
+                require(rec.creditsScaled >= 0) { "第二课堂记录“${rec.title}”学分不能为负数" }
+            }
+        }
+
+        backup.campusActivities?.let { activities ->
+            val actIds = activities.map { it.id }
+            require(actIds.size == actIds.toSet().size) { "备份中有重复的校园活动编号" }
+            activities.forEach { act ->
+                require(act.title.isNotBlank()) { "备份中有空标题的校园活动" }
+                require(act.expectedCreditsScaled >= 0) { "校园活动“${act.title}”预计学分不能为负数" }
+                val dateText = act.date?.trim().orEmpty()
+                if (dateText.isNotBlank()) {
+                    runCatching { LocalDate.parse(dateText) }.getOrElse {
+                        error("校园活动“${act.title}”日期格式不正确")
+                    }
+                }
+                val startText = act.startTime?.trim().orEmpty()
+                val endText = act.endTime?.trim().orEmpty()
+                val startParsed = if (startText.isNotBlank()) {
+                    runCatching { LocalTime.parse(startText) }.getOrElse {
+                        error("校园活动“${act.title}”开始时间格式不正确")
+                    }
+                } else null
+                val endParsed = if (endText.isNotBlank()) {
+                    runCatching { LocalTime.parse(endText) }.getOrElse {
+                        error("校园活动“${act.title}”结束时间格式不正确")
+                    }
+                } else null
+                if (startParsed != null && endParsed != null) {
+                    require(endParsed > startParsed) { "校园活动“${act.title}”结束时间必须晚于开始时间" }
+                }
+            }
+        }
+    }
+}
+
+class ScheduleRepository(
+    private val context: Context,
+    private val dao: ScheduleDao,
+    private val settingsStore: SettingsStore,
+    private val onDataChanged: suspend () -> Unit = {}
+) {
+    val courses: Flow<List<CourseEntity>> = dao.observeCourses()
+    val sessions: Flow<List<SessionEntity>> = dao.observeSessions()
+    val dayOverrides: Flow<List<DayOverrideEntity>> = dao.observeDayOverrides()
+    val sessionExceptions: Flow<List<SessionExceptionEntity>> = dao.observeSessionExceptions()
+    val exams: Flow<List<ExamEntity>> = dao.observeExams()
+    val grades: Flow<List<GradeEntity>> = dao.observeGrades()
+    val cardRecords: Flow<List<CardRecordEntity>> = dao.observeCardRecords()
+    val electricityReadings: Flow<List<ElectricityReadingEntity>> = dao.observeElectricityReadings()
+    val courseTodos: Flow<List<CourseTodoEntity>> = dao.observeCourseTodos()
+    val settings: Flow<SemesterSettings> = combine(dao.observeAppConfig(), settingsStore.settings) { config, fallback ->
+        config?.let { BackupCodec.decodeSemesterSettings(it.semesterSettingsJson) } ?: fallback
+    }
+    val reminderSettings: Flow<ReminderSettings> = settingsStore.reminderSettings
+    val campusProfile: Flow<CampusProfile> = combine(dao.observeAppConfig(), settingsStore.campusProfile) { config, fallback ->
+        config?.let { BackupCodec.decodeCampusProfile(it.campusProfileJson) } ?: fallback
+    }
+    val appearanceSettings: Flow<AppearanceSettings> = settingsStore.appearanceSettings
+    val archivedSemesters: Flow<List<ArchivedSemesterEntity>> = dao.observeArchivedSemesters()
+    val secondClassConfig: Flow<SecondClassConfig> = dao.observeSecondClassConfig().map { entity ->
+        entity?.let { BackupCodec.decodeSecondClassConfig(it.configJson) } ?: SecondClassConfig()
+    }
+    val secondClassRecords: Flow<List<SecondClassRecordEntity>> = dao.observeSecondClassRecords()
+    val campusActivities: Flow<List<CampusActivityEntity>> = dao.observeCampusActivities()
+
+    private val writeMutex = Mutex()
+
+    private suspend fun readSecondClassConfigLocked(): SecondClassConfig =
+        dao.getSecondClassConfigOnce()?.let { BackupCodec.decodeSecondClassConfig(it.configJson) }
+            ?: SecondClassConfig()
+
+    suspend fun readSecondClassSyncEpoch(): Long = writeMutex.withLock {
+        readSecondClassConfigLocked().syncEpoch
+    }
+
+    suspend fun saveSecondClassRubric(rubric: SecondClassRubric) {
+        writeMutex.withLock {
+            val current = readSecondClassConfigLocked()
+            dao.upsertSecondClassConfig(BackupCodec.encodeSecondClassConfig(current.copy(rubric = rubric)))
+        }
+        onDataChanged()
+    }
+
+    enum class SecondClassSyncRejectReason {
+        STALE_EPOCH,
+        UNIDENTIFIED_ACCOUNT,
+        CONFLICTING_ACCOUNT_IN_BATCH
+    }
+
+    data class SecondClassRecordsMergeOutcome(
+        val addedCount: Int,
+        val updatedCount: Int,
+        val linkedEstimateCount: Int,
+        val status: SecondClassSyncStatus
+    )
+
+    data class AppliedActivitiesMergeOutcome(
+        val addedCount: Int,
+        val updatedCount: Int,
+        val rescheduledCount: Int,
+        val cancelledCount: Int,
+        val detailEnrichedCount: Int,
+        val status: SecondClassSyncStatus
+    )
+
+    data class SecondClassBatchSyncOutcome(
+        val rejected: SecondClassSyncRejectReason? = null,
+        val switchedAccount: Boolean = false,
+        val summaryApplied: Boolean = false,
+        val recordsOutcome: SecondClassRecordsMergeOutcome? = null,
+        val activitiesOutcome: AppliedActivitiesMergeOutcome? = null
+    )
+
+    suspend fun applySecondClassAllSync(
+        parsed: ParsedSecondClassAll,
+        expectedSyncEpoch: Long
+    ): SecondClassBatchSyncOutcome {
+        val outcome = writeMutex.withLock {
+            val currentCfg = readSecondClassConfigLocked()
+            if (currentCfg.syncEpoch != expectedSyncEpoch) {
+                return@withLock SecondClassBatchSyncOutcome(rejected = SecondClassSyncRejectReason.STALE_EPOCH)
+            }
+
+            val distinctIds = listOfNotNull(
+                parsed.studentId.trim().ifBlank { null },
+                parsed.summary.data?.ownerStudentId?.trim()?.ifBlank { null },
+                parsed.records.data?.studentId?.trim()?.ifBlank { null },
+                parsed.activities.data?.studentId?.trim()?.ifBlank { null }
+            ).distinct()
+            if (distinctIds.size > 1) {
+                return@withLock SecondClassBatchSyncOutcome(rejected = SecondClassSyncRejectReason.CONFLICTING_ACCOUNT_IN_BATCH)
+            }
+
+            val incomingOwner = distinctIds.firstOrNull().orEmpty()
+            val existingOwner = currentCfg.summary?.ownerStudentId?.trim().orEmpty()
+            if (existingOwner.isNotBlank() && incomingOwner.isBlank()) {
+                return@withLock SecondClassBatchSyncOutcome(rejected = SecondClassSyncRejectReason.UNIDENTIFIED_ACCOUNT)
+            }
+
+            val ownerChanged = existingOwner.isNotBlank() && incomingOwner.isNotBlank() && incomingOwner != existingOwner
+            val clearXgData = ownerChanged
+            val nextEpoch = if (ownerChanged) currentCfg.syncEpoch + 1L else currentCfg.syncEpoch
+
+            val incomingSummary = parsed.summary.data
+            val nextSummary = when {
+                incomingSummary != null -> incomingSummary.copy(
+                    ownerStudentId = incomingOwner.ifBlank { existingOwner }
+                )
+                ownerChanged -> SecondClassSummarySnapshot(ownerStudentId = incomingOwner)
+                incomingOwner.isNotBlank() && currentCfg.summary != null && currentCfg.summary.ownerStudentId.isBlank() ->
+                    currentCfg.summary.copy(ownerStudentId = incomingOwner)
+                incomingOwner.isNotBlank() && currentCfg.summary == null ->
+                    SecondClassSummarySnapshot(ownerStudentId = incomingOwner)
+                else -> currentCfg.summary
+            }
+
+            val configChanged = nextSummary != currentCfg.summary || nextEpoch != currentCfg.syncEpoch || ownerChanged
+            val updatedConfigEntity = if (configChanged) {
+                BackupCodec.encodeSecondClassConfig(
+                    currentCfg.copy(
+                        summary = nextSummary,
+                        syncEpoch = nextEpoch
+                    )
+                )
+            } else {
+                null
+            }
+
+            val existingRecordsAll = dao.getSecondClassRecordsOnce()
+            val xgRecordIds = existingRecordsAll.filter { it.source == "xg" }.mapTo(mutableSetOf()) { it.id }
+            val baseRecords = if (clearXgData) {
+                existingRecordsAll.filter { it.source != "xg" }.map { rec ->
+                    if (rec.linkedRecordId != null && rec.linkedRecordId in xgRecordIds) {
+                        rec.copy(linkedRecordId = null)
+                    } else {
+                        rec
+                    }
+                }
+            } else {
+                existingRecordsAll
+            }
+
+            val recordsToUpsert = mutableListOf<SecondClassRecordEntity>()
+            if (clearXgData) {
+                baseRecords.filter { rec ->
+                    val orig = existingRecordsAll.firstOrNull { it.id == rec.id }
+                    orig != null && orig.linkedRecordId != rec.linkedRecordId
+                }.let { recordsToUpsert += it }
+            }
+
+            val recordsParsed = parsed.records.data
+            val recordsOutcome = if (recordsParsed != null) {
+                val mergeResult = mergeSecondClassRecords(baseRecords, recordsParsed)
+                recordsToUpsert += mergeResult.recordsToUpsert
+                mergeResult.outcome
+            } else {
+                null
+            }
+
+            val existingActivitiesAll = dao.getCampusActivitiesOnce()
+            val baseActivities = if (clearXgData) {
+                existingActivitiesAll.filter { it.source != "xg" }
+            } else {
+                existingActivitiesAll
+            }
+
+            val activitiesToUpsert = mutableListOf<CampusActivityEntity>()
+            val activitiesParsed = parsed.activities.data
+            val activitiesOutcome = if (activitiesParsed != null) {
+                val bySchoolEventId = baseActivities
+                    .filter { !it.schoolEventId.isNullOrBlank() }
+                    .associateBy { it.schoolEventId!! }
+                val unidentifiedXgByTitleCat = baseActivities
+                    .filter { it.source == "xg" && it.schoolEventId.isNullOrBlank() }
+                    .groupBy { "${it.title.trim()}|${it.category.name}" }
+
+                var added = 0
+                var updated = 0
+                var rescheduled = 0
+                var cancelled = 0
+                var detailEnriched = 0
+
+                for (incoming in activitiesParsed.activities) {
+                    // Distinct known schoolEventIds are NEVER merged across different IDs even if titles match.
+                    val existingMatch = if (!incoming.schoolEventId.isNullOrBlank()) {
+                        bySchoolEventId[incoming.schoolEventId]
+                    } else {
+                        unidentifiedXgByTitleCat["${incoming.title.trim()}|${incoming.category.name}"]?.singleOrNull()
+                    }
+                    if (existingMatch == null) {
+                        added++
+                        if (!incoming.date.isNullOrBlank() && !incoming.startTime.isNullOrBlank() && !incoming.endTime.isNullOrBlank()) {
+                            detailEnriched++
+                        }
+                        activitiesToUpsert += incoming
+                    } else {
+                        updated++
+                        val incomingHasTime = !incoming.date.isNullOrBlank() &&
+                            !incoming.startTime.isNullOrBlank() &&
+                            !incoming.endTime.isNullOrBlank()
+                        val existingHadTime = !existingMatch.date.isNullOrBlank() &&
+                            !existingMatch.startTime.isNullOrBlank() &&
+                            !existingMatch.endTime.isNullOrBlank()
+                        val timeChanged = incomingHasTime && existingHadTime && (
+                            incoming.date != existingMatch.date ||
+                                incoming.startTime != existingMatch.startTime ||
+                                incoming.endTime != existingMatch.endTime
+                            )
+                        if (incomingHasTime && !existingHadTime) detailEnriched++
+                        if (timeChanged) rescheduled++
+
+                        val nextStatus = when {
+                            incoming.schoolStatus == CampusActivityStatus.CANCELLED -> {
+                                if (existingMatch.schoolStatus != CampusActivityStatus.CANCELLED) cancelled++
+                                CampusActivityStatus.CANCELLED
+                            }
+                            timeChanged -> CampusActivityStatus.RESCHEDULED
+                            incoming.schoolStatus == CampusActivityStatus.COMPLETED -> CampusActivityStatus.COMPLETED
+                            else -> existingMatch.schoolStatus
+                        }
+
+                        // Preserve local user overrides (showInSchedule, reminderEnabled, remindEvaluate,
+                        // manual time/location when school doesn't provide them).
+                        val merged = existingMatch.copy(
+                            schoolEventId = existingMatch.schoolEventId ?: incoming.schoolEventId,
+                            title = incoming.title,
+                            category = incoming.category,
+                            subCategory = incoming.subCategory.ifBlank { existingMatch.subCategory },
+                            registeredAt = incoming.registeredAt.ifBlank { existingMatch.registeredAt },
+                            date = if (incomingHasTime) incoming.date else existingMatch.date,
+                            startTime = if (incomingHasTime) incoming.startTime else existingMatch.startTime,
+                            endTime = if (incomingHasTime) incoming.endTime else existingMatch.endTime,
+                            location = incoming.location.ifBlank { existingMatch.location },
+                            schoolStatus = nextStatus,
+                            showInSchedule = if (nextStatus == CampusActivityStatus.CANCELLED) false else existingMatch.showInSchedule,
+                            reminderEnabled = if (nextStatus == CampusActivityStatus.CANCELLED) false else existingMatch.reminderEnabled,
+                            remindEvaluate = if (nextStatus == CampusActivityStatus.CANCELLED) false else existingMatch.remindEvaluate,
+                            note = incoming.note.ifBlank { existingMatch.note }
+                        )
+                        activitiesToUpsert += merged
+                    }
+                }
+                AppliedActivitiesMergeOutcome(
+                    addedCount = added,
+                    updatedCount = updated,
+                    rescheduledCount = rescheduled,
+                    cancelledCount = cancelled,
+                    detailEnrichedCount = detailEnriched,
+                    status = activitiesParsed.status
+                )
+            } else {
+                null
+            }
+
+            if (clearXgData || updatedConfigEntity != null || recordsToUpsert.isNotEmpty() || activitiesToUpsert.isNotEmpty()) {
+                dao.applySecondClassBatchSync(
+                    clearXgRecords = clearXgData,
+                    clearXgActivities = clearXgData,
+                    config = updatedConfigEntity,
+                    recordsToUpsert = recordsToUpsert,
+                    activitiesToUpsert = activitiesToUpsert
+                )
+            }
+
+            SecondClassBatchSyncOutcome(
+                rejected = null,
+                switchedAccount = ownerChanged,
+                summaryApplied = incomingSummary != null,
+                recordsOutcome = recordsOutcome,
+                activitiesOutcome = activitiesOutcome
+            )
+        }
+        if (outcome.rejected == null) onDataChanged()
+        return outcome
+    }
+
+    suspend fun applySecondClassSummarySync(
+        snapshot: SecondClassSummarySnapshot,
+        expectedSyncEpoch: Long
+    ): Boolean {
+        val batch = applySecondClassAllSync(
+            parsed = ParsedSecondClassAll(
+                studentId = snapshot.ownerStudentId,
+                summary = SectionSyncOutcome(SecondClassSyncStatus.COMPLETE, data = snapshot),
+                records = SectionSyncOutcome(SecondClassSyncStatus.FAILED),
+                activities = SectionSyncOutcome(SecondClassSyncStatus.FAILED)
+            ),
+            expectedSyncEpoch = expectedSyncEpoch
+        )
+        return batch.rejected == null && batch.summaryApplied
+    }
+
+    suspend fun mergeSecondClassRecordsSync(
+        parsed: ParsedSecondClassRecords,
+        expectedSyncEpoch: Long
+    ): SecondClassRecordsMergeOutcome? {
+        val batch = applySecondClassAllSync(
+            parsed = ParsedSecondClassAll(
+                studentId = parsed.studentId,
+                summary = SectionSyncOutcome(SecondClassSyncStatus.FAILED),
+                records = SectionSyncOutcome(parsed.status, data = parsed),
+                activities = SectionSyncOutcome(SecondClassSyncStatus.FAILED)
+            ),
+            expectedSyncEpoch = expectedSyncEpoch
+        )
+        return if (batch.rejected == null) batch.recordsOutcome else null
+    }
+
+    suspend fun mergeAppliedActivitiesSync(
+        parsed: ParsedAppliedActivities,
+        expectedSyncEpoch: Long
+    ): AppliedActivitiesMergeOutcome? {
+        val batch = applySecondClassAllSync(
+            parsed = ParsedSecondClassAll(
+                studentId = parsed.studentId,
+                summary = SectionSyncOutcome(SecondClassSyncStatus.FAILED),
+                records = SectionSyncOutcome(SecondClassSyncStatus.FAILED),
+                activities = SectionSyncOutcome(parsed.status, data = parsed)
+            ),
+            expectedSyncEpoch = expectedSyncEpoch
+        )
+        return if (batch.rejected == null) batch.activitiesOutcome else null
+    }
+
+    suspend fun saveSecondClassRecord(record: SecondClassRecordEntity) {
+        writeMutex.withLock {
+            dao.upsertSecondClassRecord(record)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteSecondClassRecord(id: String) {
+        writeMutex.withLock {
+            dao.deleteSecondClassRecord(id)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveCampusActivity(activity: CampusActivityEntity) {
+        writeMutex.withLock {
+            dao.upsertCampusActivity(activity)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteCampusActivity(id: String) {
+        writeMutex.withLock {
+            dao.deleteCampusActivity(id)
+        }
+        onDataChanged()
+    }
+
+    private suspend fun ensureConfigLocked(): Pair<SemesterSettings, CampusProfile> {
+        val existing = dao.getAppConfigOnce()
+        if (existing != null) {
+            val decodedSettings = BackupCodec.decodeSemesterSettings(existing.semesterSettingsJson)
+            val decodedProfile = BackupCodec.decodeCampusProfile(existing.campusProfileJson)
+            if (decodedSettings != null && decodedProfile != null) {
+                return decodedSettings to decodedProfile
+            }
+        }
+        val maxUsedPeriod = dao.getSessionsOnce().maxOfOrNull { it.endPeriod } ?: 0
+        settingsStore.migrateSit2026DefaultsIfNeeded(maxUsedPeriod)
+        val initialSettings = settingsStore.settings.first()
+        val initialProfile = settingsStore.campusProfile.first()
+        dao.upsertAppConfig(BackupCodec.encodeAppConfig(initialSettings, initialProfile))
+        return initialSettings to initialProfile
+    }
+
+    suspend fun currentSettings(): SemesterSettings {
+        dao.getAppConfigOnce()?.let { existing ->
+            BackupCodec.decodeSemesterSettings(existing.semesterSettingsJson)?.let { return it }
+        }
+        return writeMutex.withLock { ensureConfigLocked().first }
+    }
+
+    suspend fun currentCampusProfile(): CampusProfile {
+        dao.getAppConfigOnce()?.let { existing ->
+            BackupCodec.decodeCampusProfile(existing.campusProfileJson)?.let { return it }
+        }
+        return writeMutex.withLock { ensureConfigLocked().second }
+    }
+
+    suspend fun currentAppearanceSettings(): AppearanceSettings = settingsStore.appearanceSettings.first()
+
+    suspend fun ensureSampleData(allowSampleSeed: Boolean = BuildConfig.DEBUG) {
+        var changed = false
+        writeMutex.withLock {
+            if (!settingsStore.wasSeeded() && dao.courseCount() == 0) {
+                if (allowSampleSeed) {
+                    val sample = SampleData.create()
+                    val (_, existingProfile) = ensureConfigLocked()
+                    dao.replaceScheduleAndConfig(
+                        sample.courses,
+                        sample.sessions,
+                        BackupCodec.encodeAppConfig(sample.settings, existingProfile)
+                    )
+                    settingsStore.markSeeded()
+                    changed = true
+                } else {
+                    ensureConfigLocked()
+                    settingsStore.markSeeded()
+                }
+            } else {
+                val hadConfig = dao.getAppConfigOnce() != null
+                ensureConfigLocked()
+                if (!settingsStore.wasSeeded()) settingsStore.markSeeded()
+                if (!hadConfig) changed = true
+            }
+        }
+        if (changed) onDataChanged()
+    }
+
+    suspend fun saveCourse(course: CourseEntity, sessions: List<SessionEntity>) {
+        writeMutex.withLock {
+            dao.saveCourse(course, sessions)
+            settingsStore.markSeeded()
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteCourse(id: String) {
+        writeMutex.withLock {
+            dao.deleteCourse(id)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveDayOverride(item: DayOverrideEntity) {
+        writeMutex.withLock {
+            dao.upsertDayOverride(item)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveDayOverrides(items: List<DayOverrideEntity>) {
+        writeMutex.withLock {
+            dao.upsertDayOverrides(items)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteDayOverride(date: String) {
+        writeMutex.withLock {
+            dao.deleteDayOverride(date)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveSessionException(item: SessionExceptionEntity) {
+        writeMutex.withLock {
+            dao.upsertSessionException(item)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteSessionException(date: String, sessionId: String) {
+        writeMutex.withLock {
+            dao.deleteSessionException(date, sessionId)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveExam(exam: ExamEntity) {
+        writeMutex.withLock {
+            dao.upsertExam(exam)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveExams(exams: List<ExamEntity>) {
+        writeMutex.withLock {
+            dao.upsertExams(exams)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteExam(id: String) {
+        writeMutex.withLock {
+            dao.deleteExam(id)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveGrade(grade: GradeEntity) {
+        writeMutex.withLock {
+            dao.upsertGrade(grade)
+        }
+    }
+
+    suspend fun saveGrades(grades: List<GradeEntity>) {
+        writeMutex.withLock {
+            dao.upsertGrades(grades)
+        }
+    }
+
+    suspend fun deleteGrade(id: String) {
+        writeMutex.withLock {
+            dao.deleteGrade(id)
+        }
+    }
+
+    suspend fun saveCampusProfile(profile: CampusProfile) {
+        writeMutex.withLock {
+            val (curSettings, _) = ensureConfigLocked()
+            dao.upsertAppConfig(BackupCodec.encodeAppConfig(curSettings, profile))
+        }
+        onDataChanged()
+    }
+
+    /** Records a card transaction and updates [CampusProfile.cardBalance] atomically. */
+    suspend fun recordCardTransaction(
+        type: CardRecordType,
+        title: String,
+        amount: Double,
+        occurredAt: String
+    ): Double {
+        val nextBalance = writeMutex.withLock {
+            val (curSettings, current) = ensureConfigLocked()
+            val delta = when (type) {
+                CardRecordType.TOPUP -> amount
+                CardRecordType.EXPENSE, CardRecordType.ELECTRICITY -> -amount
+            }
+            val nextBal = round2((current.cardBalance + delta).coerceAtLeast(0.0))
+            val record = CardRecordEntity(
+                type = type,
+                title = title,
+                amount = amount,
+                balanceAfter = nextBal,
+                occurredAt = occurredAt
+            )
+            dao.upsertCardRecord(record)
+            dao.upsertAppConfig(
+                BackupCodec.encodeAppConfig(
+                    curSettings,
+                    current.copy(cardBalance = nextBal, cardLastUpdated = occurredAt)
+                )
+            )
+            nextBal
+        }
+        onDataChanged()
+        return nextBalance
+    }
+
+    suspend fun deleteCardRecord(id: String) {
+        writeMutex.withLock {
+            dao.deleteCardRecord(id)
+        }
+        onDataChanged()
+    }
+
+    /** Deducts [amountYuan] from campus card and credits equivalent kWh onto dorm electricity balance. */
+    suspend fun recordPaidElectricity(
+        amountYuan: Double,
+        occurredAt: String
+    ): Pair<Double, ElectricityReadingEntity> {
+        val result = writeMutex.withLock {
+            val (curSettings, current) = ensureConfigLocked()
+            val safePrice = current.pricePerKwh.takeIf { it > 0.0 } ?: 0.60
+            val nextBalance = round2((current.cardBalance - amountYuan).coerceAtLeast(0.0))
+            val roomLabel = current.dormRoomLabel.ifBlank { "默认宿舍" }
+            dao.upsertCardRecord(
+                CardRecordEntity(
+                    type = CardRecordType.ELECTRICITY,
+                    title = "${roomLabel}交电费",
+                    amount = amountYuan,
+                    balanceAfter = nextBalance,
+                    occurredAt = occurredAt
+                )
+            )
+            val latest = dao.getElectricityReadingsOnce().firstOrNull()
+            val addedKwh = amountYuan / safePrice
+            val newYuan = round2((latest?.remainingYuan ?: 0.0) + amountYuan)
+            val newKwh = round2((latest?.remainingKwh ?: 0.0) + addedKwh)
+            val reading = ElectricityReadingEntity(
+                id = UUID.randomUUID().toString(),
+                roomLabel = roomLabel,
+                remainingKwh = newKwh,
+                remainingYuan = newYuan,
+                recordedAt = occurredAt,
+                note = "补记已缴电费 +${String.format(Locale.US, "%.2f", amountYuan)}元"
+            )
+            dao.upsertElectricityReading(reading)
+            dao.upsertAppConfig(
+                BackupCodec.encodeAppConfig(
+                    curSettings,
+                    current.copy(cardBalance = nextBalance, cardLastUpdated = occurredAt)
+                )
+            )
+            nextBalance to reading
+        }
+        onDataChanged()
+        return result
+    }
+
+    suspend fun saveElectricityReading(reading: ElectricityReadingEntity) {
+        writeMutex.withLock {
+            dao.upsertElectricityReading(reading)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteElectricityReading(id: String) {
+        writeMutex.withLock {
+            dao.deleteElectricityReading(id)
+        }
+        onDataChanged()
+    }
+
+    data class EcardSyncOutcome(
+        val updatedBalance: Double?,
+        val addedRecords: Int,
+        val totalSyncedCandidates: Int,
+        val syncedElectricityKwh: Double? = null,
+        val electricityRoomLabel: String? = null,
+        val triggeredLowElecAlert: Boolean = false,
+        val accountSwitched: Boolean = false
+    )
+
+    class StaleEcardSessionException : IllegalStateException("Ecard session changed before sync completed")
+
+    data class CommitEcardSessionResult(
+        val committed: Boolean,
+        val switchedFrom: String?
+    )
+
+    data class SecondClassRecordsMergeResult(
+        val recordsToUpsert: List<SecondClassRecordEntity>,
+        val outcome: SecondClassRecordsMergeOutcome
+    )
+
+    companion object {
+        const val MAX_BACKUP_CHARS = 4_000_000
+
+        internal fun mergeSecondClassRecords(
+            baseRecords: List<SecondClassRecordEntity>,
+            recordsParsed: ParsedSecondClassRecords
+        ): SecondClassRecordsMergeResult {
+            fun contentHashKey(rec: SecondClassRecordEntity): String =
+                SitPortalParser.fallbackSecondClassRecordSchoolId(
+                    title = rec.title,
+                    category = rec.category,
+                    subCategory = rec.subCategory,
+                    creditsScaled = rec.creditsScaled,
+                    createdAt = rec.createdAt,
+                    schoolYear = rec.schoolYear,
+                    semester = rec.semester
+                )
+
+            val bySchoolId = baseRecords
+                .filter { !it.schoolRecordId.isNullOrBlank() }
+                .associateByTo(linkedMapOf()) { it.schoolRecordId!! }
+            // Legacy versions stored hash-based schoolRecordId ("xg_rec_<hash>") when recordId was not read.
+            // Allow at most one legacy hashed row to upgrade in-place when a real schoolRecordId matches its legacy hash.
+            val legacyHashedByKey = baseRecords
+                .filter { it.source == "xg" && it.schoolRecordId?.startsWith("xg_rec_") == true }
+                .associateByTo(linkedMapOf()) { it.schoolRecordId!! }
+            // If a real schoolRecordId is intermittently omitted in a later sync, allow reuse ONLY when
+            // there is a single unambiguous same-account existing xg record with matching content hash.
+            val realIdByContentKey = linkedMapOf<String, MutableList<SecondClassRecordEntity>>()
+            for (rec in baseRecords) {
+                val sid = rec.schoolRecordId?.trim().orEmpty()
+                if (rec.source == "xg" && sid.isNotBlank() && !sid.startsWith("xg_rec_")) {
+                    realIdByContentKey.getOrPut(contentHashKey(rec)) { mutableListOf() }.add(rec)
+                }
+            }
+            val incomingRealIds = recordsParsed.records
+                .mapNotNull { it.schoolRecordId?.trim()?.takeIf { sid -> sid.isNotBlank() && !sid.startsWith("xg_rec_") } }
+                .toSet()
+
+            fun consumeMatched(rec: SecondClassRecordEntity) {
+                rec.schoolRecordId?.let { sid ->
+                    bySchoolId.remove(sid)
+                    legacyHashedByKey.remove(sid)
+                }
+                realIdByContentKey[contentHashKey(rec)]?.removeAll { it.id == rec.id }
+            }
+
+            val existingIds = baseRecords.mapTo(mutableSetOf()) { it.id }
+            val usedTargetIds = mutableSetOf<String>()
+            val unlinkedEstimates = baseRecords
+                .filter { it.status == SecondClassRecordStatus.ESTIMATED && it.linkedRecordId == null }
+                .toMutableList()
+
+            fun allocateUniqueId(baseId: String): String {
+                if (baseId !in usedTargetIds && baseId !in existingIds) return baseId
+                var suffix = 2
+                while ("${baseId}_$suffix" in usedTargetIds || "${baseId}_$suffix" in existingIds) {
+                    suffix++
+                }
+                return "${baseId}_$suffix"
+            }
+
+            val recordsToUpsert = mutableListOf<SecondClassRecordEntity>()
+            var added = 0
+            var updated = 0
+            var linked = 0
+            for (incoming in recordsParsed.records) {
+                val incomingSchoolId = incoming.schoolRecordId?.trim().orEmpty()
+                val directMatch = incomingSchoolId.takeIf { it.isNotBlank() }?.let { bySchoolId[it] }
+                val legacyMatch = if (directMatch == null && incomingSchoolId.isNotBlank() && !incomingSchoolId.startsWith("xg_rec_")) {
+                    legacyHashedByKey[contentHashKey(incoming)]
+                } else {
+                    null
+                }
+                val uniqueContentMatch = if (directMatch == null && legacyMatch == null && incomingSchoolId.startsWith("xg_rec_")) {
+                    val candidates = realIdByContentKey[incomingSchoolId]
+                    val sole = candidates?.singleOrNull()
+                    if (sole != null && sole.schoolRecordId !in incomingRealIds) sole else null
+                } else {
+                    null
+                }
+                val match = directMatch ?: legacyMatch ?: uniqueContentMatch
+                if (match != null) {
+                    consumeMatched(match)
+                }
+                val merged = if (match != null && usedTargetIds.add(match.id)) {
+                    updated++
+                    if (uniqueContentMatch != null) {
+                        incoming.copy(id = match.id, schoolRecordId = match.schoolRecordId)
+                    } else {
+                        incoming.copy(id = match.id)
+                    }
+                } else {
+                    val targetId = allocateUniqueId(incoming.id)
+                    usedTargetIds.add(targetId)
+                    added++
+                    if (targetId == incoming.id) incoming else incoming.copy(id = targetId)
+                }
+                recordsToUpsert += merged
+
+                val estIdx = unlinkedEstimates.indexOfFirst {
+                    it.category == merged.category &&
+                        it.title.trim().equals(merged.title.trim(), ignoreCase = true)
+                }
+                if (estIdx >= 0) {
+                    val est = unlinkedEstimates.removeAt(estIdx)
+                    recordsToUpsert += est.copy(linkedRecordId = merged.id)
+                    linked++
+                }
+            }
+            return SecondClassRecordsMergeResult(
+                recordsToUpsert = recordsToUpsert,
+                outcome = SecondClassRecordsMergeOutcome(added, updated, linked, recordsParsed.status)
+            )
+        }
+
+        internal fun isWriteSessionValid(
+            currentSession: EcardSessionCache,
+            expectedAccessToken: String?,
+            expectedSessionEpoch: Long?,
+            incomingStudentId: String?
+        ): Boolean {
+            if (expectedAccessToken == null && expectedSessionEpoch == null) return true
+            val activeToken = currentSession.accessToken.trim()
+            if (expectedAccessToken != null) {
+                val expectedToken = expectedAccessToken.trim()
+                if (activeToken.isBlank() || activeToken != expectedToken) return false
+            }
+            if (expectedSessionEpoch != null && currentSession.sessionEpoch != expectedSessionEpoch) {
+                return false
+            }
+            // Enforce active studentId match for direct-token requests; interactive WebView sync passes
+            // expectedAccessToken = null so switching accounts in the same WebView session remains allowed
+            // as long as sessionEpoch has not moved externally.
+            if (expectedAccessToken != null) {
+                val incomingId = incomingStudentId?.trim().orEmpty()
+                val activeId = currentSession.studentId.trim()
+                if (incomingId.isNotBlank() && activeId.isNotBlank() && activeId != incomingId) {
+                    return false
+                }
+            }
+            return true
+        }
+
+        internal fun isPortalEcardOwnershipConfirmed(
+            existingOwner: String,
+            incomingStudentId: String,
+            currentAccessToken: String,
+            incomingAuthToken: String?
+        ): Boolean {
+            if (existingOwner.isBlank() || incomingStudentId.isNotBlank()) return true
+            val curToken = currentAccessToken.trim()
+            val incToken = incomingAuthToken?.trim().orEmpty()
+            return curToken.isNotBlank() && incToken.isNotBlank() && curToken == incToken
+        }
+
+        internal fun isElectricityWriteValid(
+            currentSession: EcardSessionCache,
+            expectedRoomEpoch: Long?,
+            expectedBoundRoomJson: String?
+        ): Boolean {
+            if (expectedRoomEpoch != null && currentSession.roomEpoch != expectedRoomEpoch) {
+                return false
+            }
+            val expectedRoom = expectedBoundRoomJson?.trim()?.takeIf { it.isNotBlank() }
+            if (expectedRoom != null) {
+                val activeRoom = currentSession.boundRoomJson.trim()
+                if (activeRoom.isBlank() || activeRoom != expectedRoom) return false
+            }
+            return true
+        }
+    }
+
+    /** Applies balance, deduplicated transaction bills, and optional dorm electricity from ecard.sit.edu.cn. */
+    suspend fun applyEcardSync(
+        balanceYuan: Double?,
+        studentId: String?,
+        records: List<CardRecordEntity>,
+        syncedAt: String,
+        electricityRoomLabel: String? = null,
+        electricityRemainingKwh: Double? = null,
+        sections: EcardSyncSections? = null,
+        hasBoundRoomParams: Boolean? = null,
+        expectedAccessToken: String? = null,
+        expectedSessionEpoch: Long? = null,
+        sessionAuthToken: String? = null,
+        sessionBoundRoomJson: String? = null,
+        expectedRoomEpoch: Long? = null,
+        expectedBoundRoomJson: String? = null,
+        clearAutoSyncPause: Boolean = false
+    ): EcardSyncOutcome {
+        val outcome = writeMutex.withLock {
+            val currentSession = settingsStore.readEcardSession()
+            if (!isWriteSessionValid(currentSession, expectedAccessToken, expectedSessionEpoch, studentId)) {
+                throw StaleEcardSessionException()
+            }
+            val cleanStudentId = studentId?.trim().orEmpty()
+            val cleanRoom = electricityRoomLabel?.trim().orEmpty()
+            var (curSettings, current) = ensureConfigLocked()
+            if (expectedAccessToken == null) {
+                val existingOwner = current.studentId.trim().ifBlank { currentSession.studentId.trim() }
+                if (!isPortalEcardOwnershipConfirmed(
+                        existingOwner = existingOwner,
+                        incomingStudentId = cleanStudentId,
+                        currentAccessToken = currentSession.accessToken,
+                        incomingAuthToken = sessionAuthToken
+                    )
+                ) {
+                    error("未能确认校园卡账号归属，请重新登录电子校园卡后再同步")
+                }
+            }
+            val switchedFrom = if (cleanStudentId.isNotBlank()) {
+                switchAccountLocked(
+                    cleanId = cleanStudentId,
+                    clearRoomBinding = true,
+                    preloadedSession = currentSession
+                )
+            } else {
+                null
+            }
+            if (switchedFrom != null) {
+                val reloaded = ensureConfigLocked()
+                curSettings = reloaded.first
+                current = reloaded.second
+            }
+            val accountSwitched = switchedFrom != null
+            val portalSuppliedFreshRoom = !sessionBoundRoomJson.isNullOrBlank()
+            val roomWriteValid = isElectricityWriteValid(
+                currentSession = currentSession,
+                expectedRoomEpoch = expectedRoomEpoch,
+                expectedBoundRoomJson = expectedBoundRoomJson
+            ) && (!accountSwitched || portalSuppliedFreshRoom)
+
+            val shouldUpdateSession = sessionAuthToken != null ||
+                cleanStudentId.isNotBlank() ||
+                !sessionBoundRoomJson.isNullOrBlank() ||
+                clearAutoSyncPause
+            if (shouldUpdateSession) {
+                settingsStore.saveEcardSession(
+                    accessToken = sessionAuthToken,
+                    boundRoomJson = sessionBoundRoomJson,
+                    boundRoomName = if (roomWriteValid) cleanRoom.ifBlank { null } else null,
+                    preserveRoomBinding = !accountSwitched,
+                    studentId = cleanStudentId.ifBlank { null },
+                    autoSyncPaused = if (clearAutoSyncPause) false else null
+                )
+            }
+            val existing = if (accountSwitched) emptyList() else dao.getCardRecordsOnce()
+            val existingIds = existing.mapTo(mutableSetOf()) { it.id }
+            val existingKeys = existing.mapTo(mutableSetOf()) {
+                ecardDedupeKey(it)
+            }
+            val uniqueNew = mutableListOf<CardRecordEntity>()
+            for (rec in records) {
+                if (rec.id in existingIds) continue
+                val key = ecardDedupeKey(rec)
+                if (!rec.id.startsWith("ecard-tx-") && key in existingKeys) continue
+                existingIds += rec.id
+                existingKeys += key
+                uniqueNew += rec
+            }
+            if (uniqueNew.isNotEmpty()) {
+                dao.upsertCardRecords(uniqueNew)
+            }
+            val nextBalance = balanceYuan?.let { round2(it.coerceAtLeast(0.0)) }
+            val rawSyncedKwh = electricityRemainingKwh?.let { round2(it.coerceAtLeast(0.0)) }
+            val syncedKwh = if (roomWriteValid) rawSyncedKwh else null
+            val effectiveCleanRoom = if (roomWriteValid) cleanRoom else ""
+            val effectiveSections = if (!roomWriteValid && rawSyncedKwh != null && sections != null) {
+                sections.copy(electricity = EcardFetchStatus.SKIPPED)
+            } else {
+                sections
+            }
+            var lowAlert = false
+            if (syncedKwh != null) {
+                val baseRoomLabel = if (accountSwitched) "" else current.dormRoomLabel
+                val targetRoom = effectiveCleanRoom.ifBlank { baseRoomLabel.ifBlank { "校园卡绑定宿舍" } }
+                val latestElec = if (accountSwitched) null else dao.getElectricityReadingsOnce().firstOrNull()
+                val sameReadingRecent = latestElec != null &&
+                    latestElec.roomLabel == targetRoom &&
+                    kotlin.math.abs(latestElec.remainingKwh - syncedKwh) < 0.01 &&
+                    latestElec.recordedAt.take(15) == syncedAt.take(15)
+                if (!sameReadingRecent) {
+                    val price = current.pricePerKwh.takeIf { it > 0.0 } ?: 0.60
+                    dao.upsertElectricityReading(
+                        ElectricityReadingEntity(
+                            roomLabel = targetRoom,
+                            remainingKwh = syncedKwh,
+                            remainingYuan = round2(syncedKwh * price),
+                            recordedAt = syncedAt,
+                            note = "电子校园卡同步"
+                        )
+                    )
+                }
+                lowAlert = current.lowElectricityAlertEnabled && syncedKwh <= current.lowElectricityKwh
+            }
+            val boundRoomPresent = hasBoundRoomParams ?: (
+                !sessionBoundRoomJson.isNullOrBlank() ||
+                    settingsStore.readEcardSession().boundRoomJson.isNotBlank()
+                )
+            val merged = CampusLogic.mergeEcardSyncProfile(
+                current = current,
+                cleanStudentId = cleanStudentId,
+                nextBalance = nextBalance,
+                uniqueNewRecordCount = uniqueNew.size,
+                syncedAt = syncedAt,
+                cleanRoom = effectiveCleanRoom,
+                syncedKwh = syncedKwh,
+                sections = effectiveSections,
+                hasBoundRoomParams = boundRoomPresent
+            )
+            if (merged.profile != current) {
+                dao.upsertAppConfig(BackupCodec.encodeAppConfig(curSettings, merged.profile))
+            }
+            EcardSyncOutcome(
+                updatedBalance = nextBalance,
+                addedRecords = uniqueNew.size,
+                totalSyncedCandidates = records.size,
+                syncedElectricityKwh = syncedKwh,
+                electricityRoomLabel = effectiveCleanRoom.ifBlank { null },
+                triggeredLowElecAlert = lowAlert,
+                accountSwitched = accountSwitched || merged.accountSwitched
+            )
+        }
+        onDataChanged()
+        return outcome
+    }
+
+    suspend fun clearEcardPaySession() {
+        writeMutex.withLock {
+            settingsStore.clearEcardSession(clearRoomBinding = true)
+            EcardPaymentCodeClient.clearCachedToken()
+        }
+    }
+
+    private suspend fun switchAccountLocked(
+        cleanId: String,
+        clearRoomBinding: Boolean = true,
+        preloadedSession: EcardSessionCache? = null
+    ): String? {
+        if (cleanId.isBlank()) return null
+        val (curSettings, current) = ensureConfigLocked()
+        val prevProfileId = current.studentId.trim()
+        val loadedSession = preloadedSession ?: settingsStore.readEcardSession()
+        val prevSessionId = loadedSession.studentId.trim()
+        val prev = prevProfileId.ifBlank { prevSessionId }.ifBlank { loadedSession.roomStudentId.trim() }
+        if (prev.isBlank() || (prev == cleanId && (prevSessionId.isBlank() || prevSessionId == cleanId))) {
+            return null
+        }
+        dao.switchEcardAccountAndConfig(
+            BackupCodec.encodeAppConfig(
+                curSettings,
+                current.copy(
+                    studentId = cleanId,
+                    cardNumber = "",
+                    cardBalance = 0.0,
+                    cardLastUpdated = "",
+                    billsLastUpdated = "",
+                    electricityLastUpdated = "",
+                    lastSyncIncompleteHint = "",
+                    dormRoomLabel = ""
+                )
+            )
+        )
+        settingsStore.clearEcardSession(clearRoomBinding = clearRoomBinding)
+        EcardPaymentCodeClient.clearCachedToken()
+        return prev
+    }
+
+    suspend fun switchEcardAccountIfNeeded(newStudentId: String): String? {
+        val cleanId = newStudentId.trim()
+        if (cleanId.isBlank()) return null
+        val previousId = writeMutex.withLock {
+            switchAccountLocked(cleanId, clearRoomBinding = true)
+        }
+        if (previousId != null) onDataChanged()
+        return previousId
+    }
+
+    suspend fun commitEcardLoginSession(
+        studentId: String,
+        accessToken: String,
+        expectedPreMintEpoch: Long? = null,
+        clearAutoSyncPause: Boolean = true
+    ): CommitEcardSessionResult {
+        val cleanId = studentId.trim()
+        val result = writeMutex.withLock {
+            val currentSession = settingsStore.readEcardSession()
+            if (expectedPreMintEpoch != null && currentSession.sessionEpoch != expectedPreMintEpoch) {
+                return@withLock CommitEcardSessionResult(committed = false, switchedFrom = null)
+            }
+            val switchedFrom = if (cleanId.isNotBlank()) {
+                switchAccountLocked(cleanId, clearRoomBinding = true, preloadedSession = currentSession)
+            } else {
+                null
+            }
+            settingsStore.saveEcardSession(
+                accessToken = accessToken,
+                preserveRoomBinding = switchedFrom == null,
+                studentId = cleanId.ifBlank { null },
+                autoSyncPaused = if (clearAutoSyncPause) false else null
+            )
+            CommitEcardSessionResult(committed = true, switchedFrom = switchedFrom)
+        }
+        if (result.switchedFrom != null) onDataChanged()
+        return result
+    }
+
+    suspend fun readEcardSession(): EcardSessionCache = settingsStore.readEcardSession()
+
+    suspend fun saveEcardSession(
+        accessToken: String? = null,
+        boundRoomJson: String? = null,
+        boundRoomName: String? = null,
+        preserveRoomBinding: Boolean = false,
+        studentId: String? = null,
+        autoSyncPaused: Boolean? = null
+    ) {
+        writeMutex.withLock {
+            settingsStore.saveEcardSession(
+                accessToken = accessToken,
+                boundRoomJson = boundRoomJson,
+                boundRoomName = boundRoomName,
+                preserveRoomBinding = preserveRoomBinding,
+                studentId = studentId,
+                autoSyncPaused = autoSyncPaused
+            )
+        }
+    }
+
+    suspend fun clearEcardAccessToken(
+        expectedToken: String,
+        expectedSessionEpoch: Long? = null
+    ): Boolean =
+        writeMutex.withLock {
+            settingsStore.clearEcardAccessToken(expectedToken, expectedSessionEpoch)
+        }
+
+    suspend fun isEcardSessionValid(
+        expectedAccessToken: String? = null,
+        expectedSessionEpoch: Long? = null
+    ): Boolean =
+        writeMutex.withLock {
+            val currentSession = settingsStore.readEcardSession()
+            isWriteSessionValid(
+                currentSession = currentSession,
+                expectedAccessToken = expectedAccessToken,
+                expectedSessionEpoch = expectedSessionEpoch,
+                incomingStudentId = null
+            )
+        }
+
+    suspend fun setEcardAutoSyncPaused(paused: Boolean) {
+        writeMutex.withLock {
+            settingsStore.setEcardAutoSyncPaused(paused)
+        }
+    }
+
+    /** Toggles weekly check-in on an online course, bumping completedTasks when checking in for the week. */
+    suspend fun toggleOnlineCourseCheckIn(courseId: String, currentWeek: Int): Boolean {
+        val checkedNow = writeMutex.withLock {
+            val existing = dao.getCoursesOnce().firstOrNull { it.id == courseId } ?: return false
+            val targetWeek = currentWeek.coerceAtLeast(1)
+            val alreadyChecked = existing.lastCheckedWeek == targetWeek
+            val nextCheckedWeek = if (alreadyChecked) 0 else targetWeek
+            val nextCompleted = when {
+                !alreadyChecked && existing.totalTasks > 0 && existing.completedTasks < existing.totalTasks ->
+                    existing.completedTasks + 1
+                alreadyChecked && existing.totalTasks > 0 && existing.completedTasks > 0 ->
+                    existing.completedTasks - 1
+                else -> existing.completedTasks
+            }
+            dao.upsertCourse(
+                existing.copy(
+                    lastCheckedWeek = nextCheckedWeek,
+                    completedTasks = nextCompleted
+                )
+            )
+            !alreadyChecked
+        }
+        onDataChanged()
+        return checkedNow
+    }
+
+    /** Merges portal-imported online/unscheduled courses without erasing user check-in progress. */
+    suspend fun upsertOnlineCourses(candidates: List<CourseEntity>): Int {
+        if (candidates.isEmpty()) return 0
+        val count = writeMutex.withLock {
+            val existingCourses = dao.getCoursesOnce()
+            val matches = SitPortalParser.matchPortalCourses(candidates, existingCourses.filter { it.kind == CourseKind.ONLINE })
+            var changed = 0
+            val toSave = mutableListOf<CourseEntity>()
+            for (item in candidates) {
+                val cleanName = item.name.trim()
+                if (cleanName.isBlank()) continue
+                val prev = matches[item.id]
+                toSave += if (prev != null) {
+                    prev.copy(
+                        teacher = item.teacher.ifBlank { prev.teacher },
+                        platform = item.platform.ifBlank { prev.platform },
+                        startWeek = item.startWeek,
+                        endWeek = item.endWeek,
+                        note = item.note.ifBlank { prev.note },
+                        portalSectionId = item.portalSectionId ?: prev.portalSectionId
+                    )
+                } else {
+                    item
+                }
+                changed++
+            }
+            if (toSave.isNotEmpty()) {
+                dao.upsertCourses(toSave)
+                settingsStore.markSeeded()
+            }
+            changed
+        }
+        onDataChanged()
+        return count
+    }
+
+    private fun ecardDedupeKey(rec: CardRecordEntity): String =
+        "${rec.type.name}|${rec.occurredAt.trim()}|${round2(rec.amount)}|${rec.title.trim()}"
+
+    private fun round2(v: Double): Double = Math.round(v * 100.0) / 100.0
+
+    suspend fun saveCourseTodo(todo: CourseTodoEntity) {
+        writeMutex.withLock {
+            dao.upsertCourseTodo(todo)
+        }
+        onDataChanged()
+    }
+
+    suspend fun deleteCourseTodo(id: String) {
+        writeMutex.withLock {
+            dao.deleteCourseTodo(id)
+        }
+        onDataChanged()
+    }
+
+    suspend fun clearAll() {
+        writeMutex.withLock {
+            dao.replaceAll(emptyList(), emptyList())
+            settingsStore.markSeeded()
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveSettings(value: SemesterSettings) {
+        writeMutex.withLock {
+            val (_, curProfile) = ensureConfigLocked()
+            dao.upsertAppConfig(BackupCodec.encodeAppConfig(value, curProfile))
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveReminderSettings(value: ReminderSettings) {
+        writeMutex.withLock {
+            settingsStore.saveReminderSettings(value)
+        }
+        onDataChanged()
+    }
+
+    suspend fun saveAppearanceSettings(value: AppearanceSettings) {
+        writeMutex.withLock {
+            settingsStore.saveAppearanceSettings(value)
+        }
+    }
+
+    suspend fun replaceSchedule(courses: List<CourseEntity>, sessions: List<SessionEntity>) {
+        writeMutex.withLock {
+            dao.replaceAll(courses, sessions)
+            settingsStore.markSeeded()
+        }
+        onDataChanged()
+    }
+
+    fun decodeArchivePayload(snapshotJson: String): ArchivedSemesterPayload =
+        BackupCodec.decodeArchivePayload(snapshotJson)
+
+    suspend fun deleteArchivedSemester(id: String) {
+        writeMutex.withLock {
+            dao.deleteArchivedSemester(id)
+        }
+    }
+
+    private suspend fun snapshotCurrentSemesterEntityLocked(
+        name: String,
+        settings: SemesterSettings
+    ): ArchivedSemesterEntity {
+        val cleanName = name.trim().ifBlank { error("请填写归档学期名称") }
+        val courses = dao.getCoursesOnce()
+        val payload = ArchivedSemesterPayload(
+            settings = settings,
+            courses = courses,
+            sessions = dao.getSessionsOnce(),
+            dayOverrides = dao.getDayOverridesOnce(),
+            sessionExceptions = dao.getSessionExceptionsOnce(),
+            exams = dao.getExamsOnce(),
+            courseTodos = dao.getCourseTodosOnce()
+        )
+        return ArchivedSemesterEntity(
+            name = cleanName,
+            firstWeekMonday = settings.firstWeekMonday,
+            totalWeeks = settings.totalWeeks,
+            courseCount = courses.size,
+            archivedAt = Instant.now().toString(),
+            snapshotJson = BackupCodec.encodeArchivePayload(payload)
+        )
+    }
+
+    /**
+     * Atomically archives the outgoing semester snapshot (if requested) and switches the active
+     * schedule & semester settings in one Room transaction without touching grades or eCard history.
+     */
+    suspend fun archiveAndStartNewSemester(
+        archiveCurrent: Boolean,
+        archiveName: String,
+        newSettings: SemesterSettings,
+        newCourses: List<CourseEntity> = emptyList(),
+        newSessions: List<SessionEntity> = emptyList()
+    ): ArchivedSemesterEntity? {
+        val archiveEntity = writeMutex.withLock {
+            val (prevSettings, prevProfile) = ensureConfigLocked()
+            val archive = if (archiveCurrent) {
+                snapshotCurrentSemesterEntityLocked(archiveName, prevSettings)
+            } else {
+                null
+            }
+            val nextConfig = BackupCodec.encodeAppConfig(newSettings, prevProfile)
+            dao.archiveAndSwitchSemester(
+                archive = archive,
+                courses = newCourses,
+                sessions = newSessions,
+                config = nextConfig
+            )
+            settingsStore.markSeeded()
+            archive
+        }
+        onDataChanged()
+        return archiveEntity
+    }
+
+    suspend fun replacePortalSchedule(
+        parsed: ParsedPortalSchedule,
+        includeOnline: Boolean,
+        preserveLocalRecords: Boolean,
+        confirmedImpact: PortalImportImpact?,
+        archiveCurrentName: String? = null
+    ): Int {
+        val count = writeMutex.withLock {
+            val (currentSettings, currentProfile) = ensureConfigLocked()
+            val existingCourses = dao.getCoursesOnce()
+            val existingSessions = dao.getSessionsOnce()
+            val merged = SitPortalParser.mergePortalScheduleForReplace(parsed, existingCourses, existingSessions, includeOnline)
+            val impact = SitPortalParser.portalImportImpact(
+                merged, dao.getSessionExceptionsOnce(), dao.getCourseTodosOnce(), dao.getExamsOnce()
+            )
+            if (!preserveLocalRecords && impact.hasImpact) {
+                require(confirmedImpact == impact) { "本地记录已变化，请重新查看导入预览" }
+            }
+
+            val courses = merged.scheduledCourses + merged.onlineCourses + merged.activityCourses
+            val courseIds = courses.mapTo(mutableSetOf()) { it.id }
+            val adjustedSessionIds = impact.adjustments.mapTo(mutableSetOf()) { it.sessionId }
+            val retainedCourseIds = buildSet {
+                addAll(impact.ambiguousCourseIds)
+                impact.todos.forEach { add(it.courseId) }
+                impact.exams.mapNotNullTo(this) { it.courseId }
+                existingSessions.filter { it.id in adjustedSessionIds && it.courseId !in courseIds }
+                    .mapTo(this) { it.courseId }
+            }
+            val retainedCourses = if (preserveLocalRecords) {
+                existingCourses.filter { it.id in retainedCourseIds && it.id !in courseIds }
+            } else {
+                emptyList()
+            }
+            val retainedSessions = if (preserveLocalRecords) {
+                val keptIds = merged.sessions.mapTo(mutableSetOf()) { it.id }
+                existingSessions.filter {
+                    it.id !in keptIds && (it.courseId in retainedCourseIds || it.id in adjustedSessionIds)
+                }
+            } else {
+                emptyList()
+            }
+            val archiveName = archiveCurrentName?.trim()?.takeIf { it.isNotBlank() }
+            val archive = if (archiveName != null && existingCourses.isNotEmpty()) {
+                snapshotCurrentSemesterEntityLocked(archiveName, currentSettings)
+            } else {
+                null
+            }
+            val updatedConfig = if (parsed.requiredTotalWeeks > currentSettings.totalWeeks) {
+                BackupCodec.encodeAppConfig(
+                    currentSettings.copy(totalWeeks = parsed.requiredTotalWeeks.coerceAtMost(30)),
+                    currentProfile
+                )
+            } else {
+                null
+            }
+            dao.archiveSnapshotAndUpdatePortalSchedule(
+                archive = archive,
+                courses = courses + retainedCourses,
+                sessions = merged.sessions + retainedSessions,
+                config = updatedConfig
+            )
+            settingsStore.markSeeded()
+            parsed.courses.size + if (includeOnline) parsed.onlineCandidates.size else 0
+        }
+        onDataChanged()
+        return count
+    }
+
+    suspend fun restoreSample() {
+        writeMutex.withLock {
+            val sample = SampleData.create()
+            val (_, curProfile) = ensureConfigLocked()
+            dao.replaceScheduleAndConfig(
+                sample.courses,
+                sample.sessions,
+                BackupCodec.encodeAppConfig(sample.settings, curProfile)
+            )
+            settingsStore.markSeeded()
+        }
+        onDataChanged()
+    }
+
+    suspend fun exportBackup(uri: Uri) = withContext(Dispatchers.IO) {
+        try {
+            val backup = writeMutex.withLock {
+                val (curSettings, curProfile) = ensureConfigLocked()
+                val curSecondClassConfig = readSecondClassConfigLocked()
+                BackupData(
+                    schemaVersion = 7,
+                    exportedAt = Instant.now().toString(),
+                    settings = curSettings,
+                    courses = dao.getCoursesOnce(),
+                    sessions = dao.getSessionsOnce(),
+                    dayOverrides = dao.getDayOverridesOnce(),
+                    sessionExceptions = dao.getSessionExceptionsOnce(),
+                    exams = dao.getExamsOnce(),
+                    grades = dao.getGradesOnce(),
+                    cardRecords = dao.getCardRecordsOnce(),
+                    electricityReadings = dao.getElectricityReadingsOnce(),
+                    campusProfile = curProfile,
+                    courseTodos = dao.getCourseTodosOnce(),
+                    archivedSemesters = dao.getArchivedSemestersOnce(),
+                    secondClassConfig = curSecondClassConfig,
+                    secondClassRecords = dao.getSecondClassRecordsOnce(),
+                    campusActivities = dao.getCampusActivitiesOnce()
+                )
+            }
+            val encoded = BackupCodec.encode(backup)
+            if (encoded.length > MAX_BACKUP_CHARS) {
+                error("备份文件超过导入上限（${encoded.length} 字符，上限 $MAX_BACKUP_CHARS），请先清理部分历史归档后再导出")
+            }
+            writeText(uri, encoded)
+        } catch (e: Throwable) {
+            deleteDocumentQuietly(uri)
+            throw e
+        }
+    }
+
+    suspend fun exportIcs(uri: Uri) = withContext(Dispatchers.IO) {
+        val icsContent = writeMutex.withLock {
+            val (curSettings, _) = ensureConfigLocked()
+            IcsScheduleExporter.export(
+                courses = dao.getCoursesOnce(),
+                sessions = dao.getSessionsOnce(),
+                settings = curSettings,
+                dayOverrides = dao.getDayOverridesOnce(),
+                sessionExceptions = dao.getSessionExceptionsOnce(),
+                exams = dao.getExamsOnce(),
+                campusActivities = dao.getCampusActivitiesOnce()
+            )
+        }
+        writeText(uri, icsContent)
+    }
+
+    suspend fun exportArchivedSemesterIcs(uri: Uri, archive: ArchivedSemesterEntity) = withContext(Dispatchers.IO) {
+        try {
+            val payload = decodeArchivePayload(archive.snapshotJson)
+            val icsContent = IcsScheduleExporter.export(
+                courses = payload.courses,
+                sessions = payload.sessions,
+                settings = payload.settings,
+                dayOverrides = payload.dayOverrides,
+                sessionExceptions = payload.sessionExceptions,
+                exams = payload.exams,
+                calendarName = "课间 · ${archive.name}"
+            )
+            writeText(uri, icsContent)
+        } catch (e: Throwable) {
+            deleteDocumentQuietly(uri)
+            throw e
+        }
+    }
+
+    suspend fun exportArchivedSemesterIcs(uri: Uri, archiveId: String) = withContext(Dispatchers.IO) {
+        val archive = dao.getArchivedSemestersOnce().firstOrNull { it.id == archiveId }
+        if (archive == null) {
+            deleteDocumentQuietly(uri)
+            error("历史学期已不存在")
+        }
+        exportArchivedSemesterIcs(uri, archive)
+    }
+
+    suspend fun exportCsvTemplate(uri: Uri) = withContext(Dispatchers.IO) {
+        writeText(uri, CsvScheduleCodec.generateTemplateCsv())
+    }
+
+    suspend fun readCsvText(uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+        runCatching { readTextLimited(uri, maxChars = 1_000_000, label = "CSV 文件") }
+    }
+
+    internal fun defaultArchiveRestoreMode(backup: BackupData): BackupArchiveRestoreMode =
+        if (backup.archivedSemesters.isEmpty()) {
+            BackupArchiveRestoreMode.KEEP_LOCAL
+        } else {
+            BackupArchiveRestoreMode.MERGE_BY_ID
+        }
+
+    internal fun hasSecondClassPayload(backup: BackupData): Boolean =
+        backup.secondClassConfig != null ||
+            backup.secondClassRecords != null ||
+            backup.campusActivities != null
+
+    internal fun defaultSecondClassRestoreMode(backup: BackupData): BackupSecondClassRestoreMode =
+        if (hasSecondClassPayload(backup)) {
+            BackupSecondClassRestoreMode.REPLACE_WITH_BACKUP
+        } else {
+            BackupSecondClassRestoreMode.KEEP_LOCAL
+        }
+
+    suspend fun previewBackupImport(uri: Uri): Result<BackupImportPreview> = withContext(Dispatchers.IO) {
+        runCatching {
+            val text = readTextLimited(uri, maxChars = MAX_BACKUP_CHARS, label = "备份文件")
+            val backup = BackupCodec.decodeAndValidate(text)
+            val localArchives = dao.getArchivedSemestersOnce()
+            val localSecondClassCfg = dao.getSecondClassConfigOnce()?.let { BackupCodec.decodeSecondClassConfig(it.configJson) }
+            val localSecondClassRecords = dao.getSecondClassRecordsOnce()
+            val localCampusActivities = dao.getCampusActivitiesOnce()
+            BackupImportPreview(
+                backup = backup,
+                localArchivedSemesters = localArchives,
+                localSecondClassRecordCount = localSecondClassRecords.size,
+                localCampusActivityCount = localCampusActivities.size,
+                localHasSecondClassSummary = localSecondClassCfg?.summary != null
+            )
+        }
+    }
+
+    suspend fun restoreBackup(
+        backup: BackupData,
+        archiveMode: BackupArchiveRestoreMode = defaultArchiveRestoreMode(backup),
+        secondClassMode: BackupSecondClassRestoreMode = defaultSecondClassRestoreMode(backup)
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val result = runCatching {
+            BackupCodec.validate(backup)
+            writeMutex.withLock {
+                replaceEverythingAtomically(backup, archiveMode, secondClassMode)
+                settingsStore.markSeeded()
+            }
+        }
+        if (result.isSuccess) onDataChanged()
+        result
+    }
+
+    suspend fun importBackup(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
+        val preview = previewBackupImport(uri).getOrElse { return@withContext Result.failure(it) }
+        restoreBackup(
+            backup = preview.backup,
+            archiveMode = defaultArchiveRestoreMode(preview.backup),
+            secondClassMode = defaultSecondClassRestoreMode(preview.backup)
+        )
+    }
+
+    private fun writeText(uri: Uri, text: String) {
+        try {
+            context.contentResolver.openOutputStream(uri, "wt")?.bufferedWriter(Charsets.UTF_8)?.use {
+                it.write(text)
+            } ?: error("无法打开要保存的文件")
+        } catch (e: Throwable) {
+            deleteDocumentQuietly(uri)
+            throw e
+        }
+    }
+
+    private fun deleteDocumentQuietly(uri: Uri) {
+        runCatching {
+            if (uri.scheme == "file") {
+                uri.path?.let { File(it).delete() }
+            } else {
+                DocumentsContract.deleteDocument(context.contentResolver, uri)
+            }
+        }
+    }
+
+    private fun readTextLimited(uri: Uri, maxChars: Int, label: String): String =
+        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+            val output = StringBuilder()
+            val buffer = CharArray(8192)
+            while (true) {
+                val count = reader.read(buffer)
+                if (count < 0) break
+                if (output.length + count > maxChars) error("${label}过大，无法读取")
+                output.append(buffer, 0, count)
+            }
+            output.toString()
+        } ?: error("无法读取所选文件")
+
+    private suspend fun replaceEverythingAtomically(
+        backup: BackupData,
+        archiveMode: BackupArchiveRestoreMode,
+        secondClassMode: BackupSecondClassRestoreMode
+    ) {
+        val (_, currentProfile) = ensureConfigLocked()
+        val currentSecondClassConfig = readSecondClassConfigLocked()
+        val preSession = settingsStore.readEcardSession()
+        val backupId = backup.campusProfile?.studentId?.trim().orEmpty()
+        val keepActiveSession = backup.campusProfile != null &&
+            backupId.isNotBlank() &&
+            preSession.studentId.isNotBlank() &&
+            preSession.studentId.trim() == backupId
+        val targetProfile = backup.campusProfile ?: currentProfile
+        val config = BackupCodec.encodeAppConfig(backup.settings, targetProfile)
+        val restoredSecondClassEntity = if (secondClassMode == BackupSecondClassRestoreMode.REPLACE_WITH_BACKUP) {
+            val baseConfig = backup.secondClassConfig ?: SecondClassConfig()
+            val bumpedEpoch = maxOf(currentSecondClassConfig.syncEpoch, baseConfig.syncEpoch) + 1L
+            BackupCodec.encodeSecondClassConfig(baseConfig.copy(syncEpoch = bumpedEpoch))
+        } else {
+            null
+        }
+        dao.replaceEverythingWithConfig(
+            courses = backup.courses,
+            sessions = backup.sessions,
+            dayOverrides = backup.dayOverrides,
+            sessionExceptions = backup.sessionExceptions,
+            exams = backup.exams,
+            grades = backup.grades,
+            cardRecords = backup.cardRecords,
+            electricityReadings = backup.electricityReadings,
+            courseTodos = backup.courseTodos,
+            archivedSemesters = backup.archivedSemesters,
+            archiveMode = archiveMode,
+            secondClassMode = secondClassMode,
+            secondClassConfig = restoredSecondClassEntity,
+            secondClassRecords = backup.secondClassRecords.orEmpty(),
+            campusActivities = backup.campusActivities.orEmpty(),
+            config = config
+        )
+        if (!keepActiveSession) {
+            settingsStore.clearEcardSession(clearRoomBinding = true, pauseAutoSync = true)
+            EcardPaymentCodeClient.clearCachedToken()
+        }
+    }
+}
