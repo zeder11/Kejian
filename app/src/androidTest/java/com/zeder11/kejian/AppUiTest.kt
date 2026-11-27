@@ -468,8 +468,8 @@ class AppUiTest {
 
         // Restore sample baseline inside collapsed Data & Backup card
         expandMyCard("数据与备份")
-        val editionLabel = if (EcardPaymentCodeClient.hasKey()) "自用版" else "分享版"
-        scrollMainListTo("课间 ${BuildConfig.VERSION_NAME} · Debug · $editionLabel")
+        val editionSuffix = if (EcardPaymentCodeClient.hasKey()) " · 自用版" else ""
+        scrollMainListTo("课间 ${BuildConfig.VERSION_NAME} · Debug$editionSuffix")
         scrollMainListTo("恢复示例课程")
         rule.waitForIdle()
         rule.onNodeWithText("恢复示例课程").performClick()
