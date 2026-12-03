@@ -39,7 +39,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -52,7 +51,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.launch
 import java.time.LocalDate
 import kotlin.math.abs
 
@@ -76,7 +74,7 @@ fun WeekPickerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = (draftWeek - 1).coerceIn(0, safeTotal - 1))
     val snapFling = rememberSnapFlingBehavior(lazyListState = listState)
-    val scope = rememberCoroutineScope()
+    var wheelTarget by remember { mutableStateOf<Int?>(null) }
 
     val centeredIndex by remember(safeTotal) {
         derivedStateOf {
@@ -89,10 +87,25 @@ fun WeekPickerSheet(
         }
     }
 
-    LaunchedEffect(listState) {
+    val requestedWheelIndex = wheelTarget
+    LaunchedEffect(listState, requestedWheelIndex) {
+        if (requestedWheelIndex != null) {
+            try {
+                listState.scrollToItem(requestedWheelIndex)
+            } finally {
+                if (wheelTarget == requestedWheelIndex) wheelTarget = null
+            }
+        }
+    }
+
+    LaunchedEffect(listState, safeTotal) {
         var wasScrolling = false
-        snapshotFlow { centeredIndex to listState.isScrollInProgress }
-            .collect { (idx, scrolling) ->
+        snapshotFlow { Triple(centeredIndex, listState.isScrollInProgress, wheelTarget != null) }
+            .collect { (idx, scrolling, programmatic) ->
+                if (programmatic || wheelTarget != null) {
+                    wasScrolling = false
+                    return@collect
+                }
                 val justSettled = wasScrolling && !scrolling
                 wasScrolling = scrolling
                 if (scrolling || justSettled) {
@@ -137,7 +150,7 @@ fun WeekPickerSheet(
                         draftWeek = actualCurrentWeek
                         inputText = actualCurrentWeek.toString()
                         inputError = null
-                        scope.launch { listState.animateScrollToItem(actualCurrentWeek - 1) }
+                        wheelTarget = actualCurrentWeek - 1
                     }) {
                         Text("回到第 $actualCurrentWeek 周（本周）")
                     }
@@ -189,7 +202,7 @@ fun WeekPickerSheet(
                                     draftWeek = week
                                     inputText = week.toString()
                                     inputError = null
-                                    scope.launch { listState.animateScrollToItem(index) }
+                                    wheelTarget = index
                                 }
                                 .padding(horizontal = 18.dp)
                                 .alpha(itemAlpha),
@@ -230,7 +243,7 @@ fun WeekPickerSheet(
                         val parsed = inputText.toIntOrNull()
                         if (parsed != null && parsed in 1..safeTotal && parsed != draftWeek) {
                             draftWeek = parsed
-                            scope.launch { listState.animateScrollToItem(parsed - 1) }
+                            wheelTarget = parsed - 1
                         }
                     },
                     label = { Text("手动输入周数") },

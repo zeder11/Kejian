@@ -7,10 +7,10 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
@@ -23,12 +23,17 @@ object BackgroundImageStorage {
         runCatching {
             val bitmap = decodeScaledBitmap(context.contentResolver, uri, MAX_DIMENSION_PX)
                 ?: error("无法读取所选图片，请换一张图片重试")
-            val dest = File(context.filesDir, "$FILE_PREFIX${System.currentTimeMillis()}$FILE_SUFFIX")
-            try {
-                FileOutputStream(dest).use { out ->
-                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)) {
-                        error("保存背景图失败")
+            val dest = try {
+                val temp = File.createTempFile(FILE_PREFIX, ".tmp", context.filesDir)
+                try {
+                    FileOutputStream(temp).use { out ->
+                        check(bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)) { "保存背景图失败" }
                     }
+                    val target = File(context.filesDir, temp.nameWithoutExtension + FILE_SUFFIX)
+                    check(temp.renameTo(target)) { "保存背景图失败" }
+                    target
+                } finally {
+                    temp.delete()
                 }
             } finally {
                 bitmap.recycle()
@@ -100,24 +105,19 @@ object BackgroundImageStorage {
             if (decoded != null) return decoded
         }
 
-        val bytes = readUriBytes(resolver, uri) ?: return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val boundsStream = openImageStream(resolver, uri) ?: return null
+        boundsStream.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
 
         val sampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
         val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+        return openImageStream(resolver, uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
     }
 
-    private fun readUriBytes(resolver: ContentResolver, uri: Uri): ByteArray? =
-        runCatching {
-            resolver.openInputStream(uri)?.use { it.readBytes() }
-        }.getOrNull() ?: runCatching {
-            resolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                FileInputStream(pfd.fileDescriptor).use { it.readBytes() }
-            }
-        }.getOrNull()
+    private fun openImageStream(resolver: ContentResolver, uri: Uri) =
+        runCatching { resolver.openInputStream(uri) }.getOrNull()
+            ?: resolver.openFileDescriptor(uri, "r")?.let { ParcelFileDescriptor.AutoCloseInputStream(it) }
 
     private fun computeInSampleSize(width: Int, height: Int, maxDim: Int): Int {
         var inSampleSize = 1

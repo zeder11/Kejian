@@ -1,5 +1,7 @@
 package com.zeder11.kejian.sit
 
+import com.zeder11.kejian.data.readUtf8Limited
+
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
@@ -521,11 +523,7 @@ object SitEcardDirectClient {
             val code = conn.responseCode
             if (code !in 200..299) {
                 val errorText = runCatching {
-                    conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use { reader ->
-                        val buf = CharArray(2048)
-                        val count = reader.read(buf)
-                        if (count > 0) String(buf, 0, count) else null
-                    }
+                    conn.errorStream?.use { it.readUtf8Limited(16 * 1024) }
                 }.getOrNull()
                 val base = httpFailure(code, url.toURI(), conn.getHeaderField("Location"))
                 throw RequestFailed(
@@ -537,7 +535,7 @@ object SitEcardDirectClient {
                     )
                 )
             }
-            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            return conn.inputStream.use { it.readUtf8Limited(2 * 1024 * 1024) }
         } finally {
             conn.disconnect()
         }

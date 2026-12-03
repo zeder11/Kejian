@@ -1,5 +1,6 @@
 package com.zeder11.kejian.ui
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -7,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 
 object ExternalAppHelper {
     const val PKG_ALIPAY = "com.eg.android.AlipayGphone"
@@ -51,6 +53,25 @@ object ExternalAppHelper {
             true
         }.getOrDefault(false)
     }
+
+    internal fun tryLaunch(launch: () -> Unit): Boolean = try {
+        launch()
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
+    internal fun openSettings(context: Context, preferred: Intent): Boolean =
+        tryLaunch { context.startActivity(preferred.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) } ||
+            tryLaunch {
+                val appDetails = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(appDetails)
+            }
 
     private const val ALIPAY_CAMPUS_CARD_URI = "alipays://platformapi/startapp?appId=2013062600000474"
 

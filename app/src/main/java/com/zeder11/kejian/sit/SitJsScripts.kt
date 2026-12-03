@@ -67,6 +67,13 @@ object SitJsScripts {
                 if (!gnmkdm) gnmkdm = 'N253508';
                 return { base: base, gnmkdm: gnmkdm };
             }
+            function readDomCourseField(text, fields) {
+                var match = text.match(/^(课程代码|课程编号|教学班|教学班名称)\s*[:：]\s*(.*)${'$'}/);
+                if (!match) return false;
+                var key = match[1].indexOf('课程') === 0 ? 'kch' : 'jxbmc';
+                if (!fields[key]) fields[key] = match[2].trim();
+                return true;
+            }
             function parseDomTimetable(docs) {
                 var list = [];
                 for (var d = 0; d < docs.length; d++) {
@@ -92,8 +99,10 @@ object SitJsScripts {
                             var zcd = zcdMatch ? zcdMatch[1].replace(/\s+/g, '') : '';
                             var cdmc = '';
                             var xm = '';
+                            var fields = { kch: '', jxbmc: '' };
                             for (var l = 0; l < lines.length; l++) {
                                 var line = lines[l];
+                                if (readDomCourseField(line, fields)) continue;
                                 if (!cdmc && (/地点|校区|楼|教|室|场|中心/.test(line) && !/周/.test(line))) {
                                     cdmc = line.replace(/^上课地点[:：]?\s*/, '');
                                 }
@@ -102,7 +111,10 @@ object SitJsScripts {
                                 }
                             }
                             if (kcmc && jcs && zcd) {
-                                list.push({ kcmc: kcmc, xqj: String(xqj), jcs: jcs, zcd: zcd, cdmc: cdmc, xm: xm });
+                                list.push({
+                                    kcmc: kcmc, xqj: String(xqj), jcs: jcs, zcd: zcd, cdmc: cdmc, xm: xm,
+                                    kch: fields.kch, jxbmc: fields.jxbmc
+                                });
                             }
                         }
                     }
@@ -118,10 +130,18 @@ object SitJsScripts {
                     for (var i = 0; i < rows.length; i++) {
                         var tds = rows[i].querySelectorAll('td');
                         if (!tds || tds.length === 0) continue;
+                        var table = rows[i].closest('table');
+                        var headers = table ? table.querySelectorAll('thead tr:last-child th, thead tr:last-child td') : [];
                         var texts = [];
+                        var fields = { kch: '', jxbmc: '' };
                         for (var c = 0; c < tds.length; c++) {
                             var t = (tds[c].innerText || tds[c].textContent || '').trim();
-                            if (t) texts.push(t);
+                            if (!t || readDomCourseField(t, fields)) continue;
+                            if (headers.length === tds.length) {
+                                var label = (headers[c].innerText || headers[c].textContent || '').trim();
+                                if (readDomCourseField(label + '：' + t, fields)) continue;
+                            }
+                            texts.push(t);
                         }
                         if (texts.length === 0) continue;
                         var joined = texts.join(' ');
@@ -129,7 +149,10 @@ object SitJsScripts {
                         var weekM = joined.match(/([0-9,\-、~～至]+周(?:\s*[\(（]?[单双全]周?[\)）]?)*)/);
                         var weeks = weekM ? weekM[1].replace(/\s+/g, '') : '';
                         if (texts[0] && (weeks || /尔雅|超星|智慧树|慕课|线上|网络|通识/.test(joined))) {
-                            list.push({ kcmc: texts[0], jsxm: texts[1] || '', qsjsz: weeks, xkbz: joined });
+                            list.push({
+                                kcmc: texts[0], jsxm: texts[1] || '', qsjsz: weeks, xkbz: joined,
+                                kch: fields.kch, jxbmc: fields.jxbmc
+                            });
                         }
                     }
                 }
@@ -176,9 +199,11 @@ object SitJsScripts {
                     return fetch(meta.base + '/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=' + meta.gnmkdm, {
                         method: 'POST',
                         credentials: 'include',
+                        redirect: 'manual',
                         headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
                         body: body
                     }).then(function(r) {
+                        if (r.type === 'opaqueredirect') return { authRedirect: true };
                         return r.text().then(function(txt) {
                             return { httpStatus: r.status, ok: r.ok, url: r.url || '', text: txt };
                         });
@@ -186,6 +211,10 @@ object SitJsScripts {
                 }
 
                 postKb('&kzlx=ck').then(function(res1) {
+                    if (res1.authRedirect) {
+                        window.KeJianBridge.onError('schedule', 'JWXT_AUTH_EXPIRED:正方教务登录已失效');
+                        return;
+                    }
                     var txt = res1.text || '';
                     var obj = null;
                     try { obj = JSON.parse(txt); } catch (_) {}
@@ -204,6 +233,10 @@ object SitJsScripts {
                         return;
                     }
                     return postKb('').then(function(res2) {
+                        if (res2.authRedirect) {
+                            window.KeJianBridge.onError('schedule', 'JWXT_AUTH_EXPIRED:正方教务登录已失效');
+                            return;
+                        }
                         var txt2 = res2.text || '';
                         var obj2 = null;
                         try { obj2 = JSON.parse(txt2); } catch (_) {}
@@ -336,9 +369,11 @@ object SitJsScripts {
                 return fetch(url, {
                     method: 'POST',
                     credentials: 'include',
+                    redirect: 'manual',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
                     body: body
                 }).then(function(r) {
+                    if (r.type === 'opaqueredirect') return { authRedirect: true };
                     return r.text().then(function(txt) {
                         return { httpStatus: r.status, ok: r.ok, url: r.url || '', text: txt };
                     });
@@ -362,6 +397,9 @@ object SitJsScripts {
                     var kbUrl = meta.base + '/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=' + meta.gnmkdm;
                     var baseBody = 'xnm=' + encodeURIComponent(xnm) + '&xqm=' + encodeURIComponent(xqm);
                     return postForm(kbUrl, baseBody + '&kzlx=ck').then(function(res) {
+                        if (res.authRedirect || isJwxtAuthDenied(res)) {
+                            return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
+                        }
                         if (!res.ok) return { ok: false, error: '课表接口返回 HTTP ' + res.httpStatus };
                         try {
                             var obj = JSON.parse(res.text);
@@ -370,13 +408,13 @@ object SitJsScripts {
                             }
                         } catch (_) {}
                         return postForm(kbUrl, baseBody).then(function(res2) {
+                            if (res2.authRedirect || isJwxtAuthDenied(res2)) {
+                                return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
+                            }
                             if (!res2.ok) return { ok: false, error: '课表接口返回 HTTP ' + res2.httpStatus };
                             var chosen = res2.text || res.text;
                             if (chosen && chosen.trim().startsWith('{')) {
                                 return { ok: true, raw: chosen };
-                            }
-                            if (isJwxtAuthDenied(res2) || isJwxtAuthDenied(res)) {
-                                return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
                             }
                             return { ok: false, error: '未获取到课表数据' };
                         });
@@ -388,11 +426,11 @@ object SitJsScripts {
                         meta.base + '/kwgl/kscx_cxXsksxxIndex.html?doType=query&gnmkdm=N358105',
                         'xnm=&xqm=&queryModel.showCount=100&queryModel.currentPage=1'
                     ).then(function(res) {
-                        if (!res.ok) return { ok: false, error: '考试接口返回 HTTP ' + res.httpStatus };
-                        if (res.text && res.text.trim().startsWith('{')) return { ok: true, raw: res.text };
-                        if (isJwxtAuthDenied(res)) {
+                        if (res.authRedirect || isJwxtAuthDenied(res)) {
                             return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
                         }
+                        if (!res.ok) return { ok: false, error: '考试接口返回 HTTP ' + res.httpStatus };
+                        if (res.text && res.text.trim().startsWith('{')) return { ok: true, raw: res.text };
                         return { ok: false, error: '未获取到考试数据' };
                     }),
                     12000,
@@ -404,11 +442,11 @@ object SitJsScripts {
                         meta.base + '/cjcx/cjcx_cxDgXscj.html?doType=query&gnmkdm=N305005',
                         'xnm=&xqm=&queryModel.showCount=300&queryModel.currentPage=1'
                     ).then(function(res) {
-                        if (!res.ok) return { ok: false, error: '成绩接口返回 HTTP ' + res.httpStatus };
-                        if (res.text && res.text.trim().startsWith('{')) return { ok: true, raw: res.text };
-                        if (isJwxtAuthDenied(res)) {
+                        if (res.authRedirect || isJwxtAuthDenied(res)) {
                             return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
                         }
+                        if (!res.ok) return { ok: false, error: '成绩接口返回 HTTP ' + res.httpStatus };
+                        if (res.text && res.text.trim().startsWith('{')) return { ok: true, raw: res.text };
                         return { ok: false, error: '未获取到成绩数据' };
                     }),
                     12000,
@@ -504,13 +542,19 @@ object SitJsScripts {
                 fetch(base + '$apiPath', {
                     method: 'POST',
                     credentials: 'include',
+                    redirect: 'manual',
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
                     body: '$formExtra'
                 }).then(function(r) {
+                    if (r.type === 'opaqueredirect') return { authRedirect: true };
                     return r.text().then(function(txt) {
                         return { httpStatus: r.status, ok: r.ok, url: r.url || '', text: txt };
                     });
                 }).then(function(res) {
+                    if (res.authRedirect) {
+                        window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务登录已失效');
+                        return;
+                    }
                     if (res.httpStatus === 401 || res.httpStatus === 403) {
                         window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务接口返回 HTTP ' + res.httpStatus);
                         return;
@@ -551,12 +595,12 @@ object SitJsScripts {
      * Fetches SIT eCard account balance and recent bills directly from `ecard.sit.edu.cn/openservice`
      * using the logged-in `accessToken` cookie, with DOM scraping fallback.
      */
-    fun fetchEcardDataAsync(silent: Boolean = false, reportError: Boolean = !silent): String {
+    fun fetchEcardDataAsync(silent: Boolean = false): String {
         val bridgeKind = if (silent) "ecard_auto" else "ecard"
         return """
         (function() {
             if (window.location.origin !== 'https://ecard.sit.edu.cn') {
-                ${if (reportError) "window.KeJianBridge.onError('$bridgeKind', '请先切换到「电子校园卡」并完成登录后再同步');" else ""}
+                window.KeJianBridge.onError('$bridgeKind', '请先切换到「电子校园卡」并完成登录后再同步');
                 return;
             }
             function readCookie(name) {
@@ -617,7 +661,7 @@ object SitJsScripts {
                         var el = all[i];
                         if (el.children && el.children.length > 0) continue;
                         var txt = (el.innerText || el.textContent || '').trim();
-                        if (/^[¥￥]\s*\d+(?:\.\d{1,2})?${'$'}/.test(txt)) {
+                        if (/^[¥￥]\s*-?\d+(?:\.\d{1,2})?${'$'}/.test(txt)) {
                             balText = txt;
                             break;
                         }
@@ -677,13 +721,13 @@ object SitJsScripts {
             function runWithToken(rawToken, dom, bound) {
                 if (!rawToken) {
                     if (hasAuthDeniedDom()) {
-                        ${if (reportError) "window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:电子校园卡提示无访问权限，请从融合门户点击「业务系统 → 校园卡业务」进入');" else ""}
+                        window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:电子校园卡提示无访问权限，请从融合门户点击「业务系统 → 校园卡业务」进入');
                         return;
                     }
                     if (dom.domBalanceText || dom.domElecDegree) {
                         window.KeJianBridge.onResult('$bridgeKind', JSON.stringify({ account: null, billsCurrent: null, billsPrev: null, elecRoom: null, boundRoomName: bound ? bound.roomName : '', boundRoomParams: (bound && bound.params) ? bound.params : null, authToken: '', dom: dom }));
                     } else {
-                        ${if (reportError) "window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:尚未检测到电子校园卡登录凭证，请从融合门户点击「业务系统 → 校园卡业务」进入');" else ""}
+                        window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:尚未检测到电子校园卡登录凭证，请从融合门户点击「业务系统 → 校园卡业务」进入');
                     }
                     return;
                 }
@@ -754,7 +798,7 @@ object SitJsScripts {
                     var hasAnyBills = (res[1] && res[1].list && res[1].list.length > 0) || (res[2] && res[2].list && res[2].list.length > 0);
                     var hasAccountOk = !!(res[0] && (res[0].retcode == null || String(res[0].retcode) === '0'));
                     if ((authExpiredCount > 0 || hasAuthDeniedDom()) && !hasAccountOk && !hasAnyBills && !res[3]) {
-                        ${if (reportError) "window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:电子校园卡无访问权限或登录已过期，请从融合门户点击「业务系统 → 校园卡业务」进入');" else ""}
+                        window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:电子校园卡无访问权限或登录已过期，请从融合门户点击「业务系统 → 校园卡业务」进入');
                         return;
                     }
                     window.KeJianBridge.onResult('$bridgeKind', JSON.stringify({
@@ -776,27 +820,29 @@ object SitJsScripts {
                     if (dom.domBalanceText || dom.domElecDegree) {
                         window.KeJianBridge.onResult('$bridgeKind', JSON.stringify({ account: null, billsCurrent: null, billsPrev: null, elecRoom: null, boundRoomName: bound ? bound.roomName : '', boundRoomParams: (bound && bound.params) ? bound.params : null, authToken: rawToken, dom: dom }));
                     } else {
-                        ${if (reportError) """
                         if (String(err).indexOf('AUTH_EXPIRED') >= 0) {
                             window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:电子校园卡无访问权限或登录已过期，请从融合门户点击「业务系统 → 校园卡业务」进入');
                         } else {
                             window.KeJianBridge.onError('$bridgeKind', '同步电子校园卡失败：' + String(err));
                         }
-                        """ else ""}
                     }
                 });
             }
             var waitCount = 0;
             function startWhenReady() {
-                var rawToken = readToken();
-                var dom = scrapeDom();
-                var bound = readBoundRoom();
-                if (!rawToken && !hasAuthDeniedDom() && !dom.domBalanceText && waitCount < 8) {
-                    waitCount++;
-                    setTimeout(startWhenReady, 300);
-                    return;
+                try {
+                    var rawToken = readToken();
+                    var dom = scrapeDom();
+                    var bound = readBoundRoom();
+                    if (!rawToken && !hasAuthDeniedDom() && !dom.domBalanceText && waitCount < 8) {
+                        waitCount++;
+                        setTimeout(startWhenReady, 300);
+                        return;
+                    }
+                    runWithToken(rawToken, dom, bound);
+                } catch (err) {
+                    window.KeJianBridge.onError('$bridgeKind', '同步电子校园卡失败：' + String(err));
                 }
-                runWithToken(rawToken, dom, bound);
             }
             startWhenReady();
         })();
@@ -1064,7 +1110,7 @@ object SitJsScripts {
                         }
                     }
                     if (!studentId) {
-                        var idMatch = line.match(/(?:学号[:：\s]*)?(\d{8,12})/);
+                        var idMatch = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
                         if (idMatch && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) {
                             studentId = idMatch[1];
                         }
@@ -1123,7 +1169,7 @@ object SitJsScripts {
                 for (var i = 0; i < rawLines.length; i++) {
                     var line = rawLines[i];
                     if (!studentId) {
-                        var idM = line.match(/(?:学号[:：\s]*)?(\d{8,12})/);
+                        var idM = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
                         if (idM && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) studentId = idM[1];
                     }
                     var sep = line.indexOf('：');
@@ -1225,7 +1271,7 @@ object SitJsScripts {
                     var line = rawLines[i];
                     if (line === '活动信息') break;
                     if (!studentId) {
-                        var idM = line.match(/(?:学号[:：\s]*)?(\d{8,12})/);
+                        var idM = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
                         if (idM && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) studentId = idM[1];
                     }
                     var sep = line.indexOf('：');
@@ -1304,7 +1350,7 @@ object SitJsScripts {
             function extractStudentId(lines) {
                 for (var i = 0; i < lines.length; i++) {
                     var line = lines[i];
-                    var m = line.match(/(?:学号[:：\s]*)?(\d{8,12})/);
+                    var m = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
                     if (m && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) return m[1];
                 }
                 return '';
@@ -1326,7 +1372,7 @@ object SitJsScripts {
                     }
                 }
                 return {
-                    routePath: '/dektxf/xfqktj',
+                    routePath: doc.location.pathname,
                     studentId: extractStudentId(r.lines),
                     fields: fields,
                     lines: r.lines.slice(0, 120)
@@ -1367,7 +1413,7 @@ object SitJsScripts {
                 var reportedTotal = totalMatch ? parseInt(totalMatch[1], 10) : null;
                 var hasNext = !!findEnabledNextControl(doc);
                 return {
-                    routePath: '/apply-manage/xsrd',
+                    routePath: doc.location.pathname,
                     studentId: extractStudentId(r.lines),
                     status: (reportedTotal != null && items.length < reportedTotal) || hasNext ? 'PARTIAL' : 'COMPLETE',
                     reportedTotal: reportedTotal,
@@ -1527,7 +1573,7 @@ object SitJsScripts {
 
                 if (accountMismatch) {
                     return {
-                        routePath: '/apply-manage/xsrd',
+                        routePath: doc.location.pathname,
                         studentId: '',
                         status: 'FAILED',
                         error: '分页期间检测到学号变化，已取消本次明细同步',
@@ -1542,7 +1588,7 @@ object SitJsScripts {
                 }
                 var finalStatus = (timedOutOnNext || stillHasNext || incompleteTotal || !confirmedEnd) ? 'PARTIAL' : 'COMPLETE';
                 return {
-                    routePath: '/apply-manage/xsrd',
+                    routePath: doc.location.pathname,
                     studentId: studentId,
                     status: finalStatus,
                     reportedTotal: reportedTotal,
@@ -1619,7 +1665,7 @@ object SitJsScripts {
                 }
                 flush();
                 return {
-                    routePath: '/apply-manage/group/xshd',
+                    routePath: doc.location.pathname,
                     studentId: extractStudentId(r.lines),
                     status: (r.text.indexOf('加载更多') >= 0 || r.text.indexOf('下一页') >= 0) ? 'PARTIAL' : 'COMPLETE',
                     items: items
@@ -1696,25 +1742,33 @@ object SitJsScripts {
             }
 
             var frame = null;
+            function isDocumentOnRoute(doc, targetPath) {
+                if (!doc || !doc.location || doc.location.origin !== 'https://xg.sit.edu.cn') return false;
+                var path = (doc.location.pathname || '').replace(/\/+${'$'}/, '');
+                return path === targetPath || path.indexOf(targetPath + '/') === 0;
+            }
             async function openInFrame(url, targetPath, readyCheck, timeoutMs) {
-                var curPath = (window.location.pathname || '').replace(/\/+${'$'}/, '');
-                if (curPath === targetPath || curPath.indexOf(targetPath + '/') === 0) {
-                    if (readyCheck(document)) return { doc: document, timedOut: false };
+                if (isDocumentOnRoute(document, targetPath) && readyCheck(document)) {
+                    return { doc: document, timedOut: false };
                 }
                 if (!frame) {
                     frame = document.createElement('iframe');
                     frame.style.cssText = 'position:fixed;left:-9999px;top:0;width:420px;height:900px;opacity:0;pointer-events:none;border:0;';
                     document.body.appendChild(frame);
                 }
+                var prevDoc = frame.contentDocument;
                 frame.src = url;
                 var start = Date.now();
                 while (Date.now() - start < timeoutMs) {
                     await sleep(300);
                     try {
-                        var doc = frame.contentDocument || (frame.contentWindow && frame.contentWindow.document);
-                        if (doc && doc.readyState === 'complete' && readyCheck(doc)) {
+                        var doc = frame.contentDocument;
+                        if (doc !== prevDoc && isDocumentOnRoute(doc, targetPath) &&
+                            doc.readyState === 'complete' && readyCheck(doc)) {
                             await sleep(250);
-                            return { doc: doc, timedOut: false };
+                            if (frame.contentDocument === doc && isDocumentOnRoute(doc, targetPath) && readyCheck(doc)) {
+                                return { doc: doc, timedOut: false };
+                            }
                         }
                     } catch (_) {}
                 }
@@ -1728,19 +1782,19 @@ object SitJsScripts {
                         var t = (d.body && d.body.innerText) || '';
                         return t.indexOf('第二课堂得分') >= 0 || t.indexOf('德育合计') >= 0 || t.indexOf('学分：') >= 0 || t.indexOf('学分:') >= 0;
                     }, 9000);
-                    var summary = summaryRes.doc ? parseSummaryDoc(summaryRes.doc) : { routePath: '/dektxf/xfqktj', timedOut: true };
+                    var summary = summaryRes.doc ? parseSummaryDoc(summaryRes.doc) : { timedOut: true };
 
                     var recordsRes = await openInFrame(RECORDS_URL, '/apply-manage/xsrd', function(d) {
                         var t = (d.body && d.body.innerText) || '';
                         return t.indexOf('认定学分') >= 0 || t.indexOf('暂无数据') >= 0 || t.indexOf('没有更多') >= 0;
                     }, Math.min(9000, Math.max(2000, globalDeadline - Date.now() - 12000)));
-                    var records = recordsRes.doc ? await collectAllRecords(recordsRes.doc, globalDeadline - 10000) : { routePath: '/apply-manage/xsrd', timedOut: true, status: 'FAILED', items: [] };
+                    var records = recordsRes.doc ? await collectAllRecords(recordsRes.doc, globalDeadline - 10000) : { timedOut: true, status: 'FAILED', items: [] };
 
                     var actRes = await openInFrame(ACTIVITIES_URL, '/apply-manage/group/xshd', function(d) {
                         var t = (d.body && d.body.innerText) || '';
                         return t.indexOf('活动名称') >= 0 || t.indexOf('暂无数据') >= 0 || t.indexOf('没有更多') >= 0;
                     }, Math.min(9000, Math.max(2000, globalDeadline - Date.now() - 2000)));
-                    var activities = actRes.doc ? parseActivitiesListDoc(actRes.doc) : { routePath: '/apply-manage/group/xshd', timedOut: true, status: 'FAILED', items: [] };
+                    var activities = actRes.doc ? parseActivitiesListDoc(actRes.doc) : { timedOut: true, status: 'FAILED', items: [] };
                     if (actRes.doc && activities && activities.items.length > 0 && Date.now() < globalDeadline - 1500) {
                         activities = await enrichActivitiesWithDetails(actRes.doc, activities, globalDeadline - 1000);
                     }

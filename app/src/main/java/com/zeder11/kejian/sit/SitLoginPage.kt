@@ -5,19 +5,21 @@ import java.net.URI
 
 internal object SitLoginPage {
     const val URL = "https://authserver.sit.edu.cn/authserver/login"
+    private val loginPath = Regex("/authserver/login(?:;jsessionid=[A-Za-z0-9._-]+)?")
 
     fun matches(url: String?): Boolean {
         val uri = url?.let { runCatching { URI(it) }.getOrNull() } ?: return false
         return uri.scheme == "https" && uri.host.equals("authserver.sit.edu.cn", ignoreCase = true) &&
-            uri.port in setOf(-1, 443) && uri.userInfo == null && uri.rawPath == "/authserver/login"
+            uri.port in setOf(-1, 443) && uri.userInfo == null && loginPath.matches(uri.rawPath.orEmpty())
     }
 
     fun fillScript(account: String, password: String, submit: Boolean = false): String {
         fun literal(value: String) = JsonPrimitive(value).toString().replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
         return """
             (function () {
+                const loginPath = new RegExp(${literal("^" + loginPath.pattern + "${'$'}")});
                 if (window.top !== window.self || location.origin !== 'https://authserver.sit.edu.cn' ||
-                    location.pathname !== '/authserver/login') return 'different_page';
+                    !loginPath.test(location.pathname)) return 'different_page';
                 const submit = $submit;
                 function visible(element) {
                     const bounds = element.getBoundingClientRect();
@@ -39,13 +41,18 @@ internal object SitLoginPage {
                     return challengeElements().length > 0;
                 }
                 function allowedSubmission(form, button) {
-                    const attr = button ? button.getAttribute('formaction') : null;
-                    const action = new URL(attr == null ? form.action : attr || location.href, location.href);
+                    const override = button ? button.getAttribute('formaction') : null;
+                    const attr = override == null ? form.getAttribute('action') : override;
+                    const rawPath = (attr || '').trim().split(/[?#]/, 1)[0];
+                    if (/[\\\x00-\x20]/.test(rawPath) ||
+                        /(?:^|\/)(?:\.|%2e){2}(?=\/|${'$'})/i.test(rawPath)) return false;
+                    let action;
+                    try { action = new URL(attr || location.href, location.href); } catch (_) { return false; }
                     const methodOverride = button ? button.getAttribute('formmethod') : null;
                     const targetOverride = button ? button.getAttribute('formtarget') : null;
                     const method = (methodOverride == null ? form.method : methodOverride).toLowerCase();
                     const target = (targetOverride == null ? form.target || '_self' : targetOverride).toLowerCase();
-                    return action.origin === location.origin && action.pathname === '/authserver/login' &&
+                    return action.origin === location.origin && loginPath.test(action.pathname) &&
                         !action.username && !action.password && method === 'post' && target === '_self';
                 }
                 const secret = Array.from(document.querySelectorAll('input[type=password]')).filter(usable);

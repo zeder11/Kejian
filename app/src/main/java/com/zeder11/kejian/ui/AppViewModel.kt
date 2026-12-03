@@ -107,7 +107,9 @@ data class CourseInput(
     val deadlineDate: String = "",
     val completedTasks: Int = 0,
     val totalTasks: Int = 0,
-    val lastCheckedWeek: Int = 0
+    val lastCheckedWeek: Int = 0,
+    val courseCode: String = "",
+    val teachingClass: String = ""
 )
 
 data class SessionInput(
@@ -407,12 +409,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun selectTab(tab: Int) { navigation.value = navigation.value.copy(tab = tab) }
 
     internal fun startAutomaticUpdateCheck() {
-        if (startupUpdateCheckStarted) return
+        if (!AppUpdateChecker.isEnabledForBuild() || startupUpdateCheckStarted) return
         startupUpdateCheckStarted = true
         checkForUpdates(manual = false)
     }
 
     internal fun checkForUpdates(manual: Boolean, onMessage: (String) -> Unit = {}) {
+        if (!AppUpdateChecker.isEnabledForBuild()) return
         if (!checkingUpdateFlow.compareAndSet(expect = false, update = true)) return
         viewModelScope.launch {
             try {
@@ -446,6 +449,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun ignoreUpdateVersion(versionName: String, onMessage: (String) -> Unit) {
+        if (!AppUpdateChecker.isEnabledForBuild()) return
         viewModelScope.launch {
             try {
                 settingsStore.setIgnoredUpdateVersion(versionName)
@@ -461,6 +465,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     internal fun setAutoCheckUpdateEnabled(enabled: Boolean, onMessage: (String) -> Unit) {
+        if (!AppUpdateChecker.isEnabledForBuild()) return
         viewModelScope.launch {
             try {
                 settingsStore.setAutoCheckUpdateEnabled(enabled)
@@ -487,6 +492,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val portalSectionId = input.id?.let { id ->
                 repository.courses.first().firstOrNull { it.id == id }?.portalSectionId
             }
+            val courseCode = input.courseCode.trim()
+            val teachingClass = input.teachingClass.trim()
             if (input.kind == CourseKind.ONLINE) {
                 require(input.startWeek in 1..currentSettings.totalWeeks) {
                     "起始周请在 1 到 ${currentSettings.totalWeeks} 之间"
@@ -515,7 +522,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     completedTasks = if (input.totalTasks > 0) input.completedTasks.coerceAtMost(input.totalTasks) else input.completedTasks,
                     totalTasks = input.totalTasks,
                     lastCheckedWeek = input.lastCheckedWeek,
-                    portalSectionId = portalSectionId
+                    portalSectionId = portalSectionId,
+                    courseCode = courseCode,
+                    teachingClass = teachingClass
                 )
                 repository.saveCourse(course, emptyList())
                 return@runCatching
@@ -571,7 +580,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 colorIndex = input.colorIndex,
                 note = input.note.trim(),
                 kind = if (input.kind == CourseKind.ACTIVITY) CourseKind.ACTIVITY else CourseKind.SCHEDULED,
-                portalSectionId = portalSectionId
+                portalSectionId = portalSectionId,
+                courseCode = courseCode,
+                teachingClass = teachingClass
             )
             repository.saveCourse(course, built)
         }
@@ -808,16 +819,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     suspend fun savePeriods(periods: List<PeriodTime>): Result<Unit> = runCatching {
-        require(periods.size in 1..20) { "每天节次数请在 1 到 20 之间" }
-        periods.forEachIndexed { index, period ->
-            val start = runCatching { LocalTime.parse(period.start) }.getOrElse { error("第 ${index + 1} 节开始时间请写成 08:00") }
-            val end = runCatching { LocalTime.parse(period.end) }.getOrElse { error("第 ${index + 1} 节结束时间请写成 08:45") }
-            require(end > start) { "第 ${index + 1} 节结束时间必须晚于开始时间" }
+        val normalized = periods.mapIndexed { i, p ->
+            p.copy(period = i + 1, start = p.start.trim(), end = p.end.trim())
         }
+        ScheduleLogic.validatePeriodTimes(normalized)
         val usedMax = repository.sessions.first().maxOfOrNull { it.endPeriod } ?: 0
-        require(periods.size >= usedMax) { "现有课程用到了第 $usedMax 节，不能直接删掉" }
+        require(normalized.size >= usedMax) { "现有课程用到了第 $usedMax 节，不能直接删掉" }
         val currentSettings = repository.settings.first()
-        repository.saveSettings(currentSettings.copy(periods = periods.mapIndexed { i, p -> p.copy(period = i + 1) }))
+        repository.saveSettings(currentSettings.copy(periods = normalized))
     }
 
     suspend fun exportBackup(uri: Uri): Result<Unit> = runCatching {
@@ -1081,12 +1090,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             require(monday.dayOfWeek == DayOfWeek.MONDAY) { "新学期第一天必须是周一" }
             require(newSettings.totalWeeks in 1..60) { "新学期总周数请在 1 到 60 之间" }
             require(newSettings.periods.isNotEmpty()) { "请先选择新学期作息时间" }
+            val normalizedPeriods = newSettings.periods.mapIndexed { i, p ->
+                p.copy(period = i + 1, start = p.start.trim(), end = p.end.trim())
+            }
+            ScheduleLogic.validatePeriodTimes(normalizedPeriods)
             if (archiveCurrent) {
                 require(archiveName.trim().isNotBlank()) { "请填写要归档的当前学期名称" }
             }
-            val cleanSettings = newSettings.copy(firstWeekMonday = monday.toString())
+            val cleanSettings = newSettings.copy(
+                firstWeekMonday = monday.toString(),
+                periods = normalizedPeriods
+            )
             val (newCourses, newSessions) = if (csvPreview != null) {
-                CsvScheduleCodec.buildImportData(csvPreview, emptyList(), emptyList())
+                val filtered = CsvScheduleCodec.prepareNewSemesterImport(csvPreview, cleanSettings)
+                CsvScheduleCodec.buildImportData(filtered, emptyList(), emptyList())
             } else {
                 emptyList<CourseEntity>() to emptyList()
             }
@@ -1531,60 +1548,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         withContext(Dispatchers.Default) {
             runCatching {
                 if (replaceAll) {
-                    return@runCatching repository.replacePortalSchedule(
+                    repository.replacePortalSchedule(
                         parsed, includeOnlineCandidates, preserveLocalRecords, confirmedImpact, archiveCurrentName
                     )
-                }
-                val currentSettings = repository.settings.first()
-                if (parsed.requiredTotalWeeks > currentSettings.totalWeeks) {
-                    repository.saveSettings(
-                        currentSettings.copy(totalWeeks = parsed.requiredTotalWeeks.coerceAtMost(30))
-                    )
-                }
-                val existingCourses = repository.courses.first().toMutableList()
-                val existingSessions = repository.sessions.first().toMutableList()
-                val matches = SitPortalParser.matchPortalCourses(
-                    parsed.courses, existingCourses.filter { it.kind == CourseKind.SCHEDULED },
-                    parsed.sessions, existingSessions
-                )
-                val sessionIdToTargetCourse = mutableMapOf<String, String>()
-                var addedCount = 0
-
-                for (c in parsed.courses) {
-                    val existing = matches[c.id]?.takeIf {
-                        it.location.trim() == c.location.trim() || c.location.isBlank()
-                    }
-                    if (existing != null) {
-                        sessionIdToTargetCourse[c.id] = existing.id
-                    } else {
-                        existingCourses += c
-                        sessionIdToTargetCourse[c.id] = c.id
-                    }
-                }
-                fun sessionKey(s: SessionEntity): String =
-                    "${s.courseId}_${s.weekday}_${s.startPeriod}_${s.endPeriod}_${ScheduleLogic.effectiveWeeks(s).sorted().joinToString(",")}"
-                val existingKeys = existingSessions.mapTo(mutableSetOf()) { sessionKey(it) }
-                for (s in parsed.sessions) {
-                    val mappedCourseId = sessionIdToTargetCourse[s.courseId] ?: s.courseId
-                    val candidate = s.copy(courseId = mappedCourseId)
-                    if (existingKeys.add(sessionKey(candidate))) {
-                        existingSessions += candidate
-                        addedCount++
-                    }
-                }
-                val upsertedOnline = if (includeOnlineCandidates && parsed.onlineCandidates.isNotEmpty()) {
-                    repository.upsertOnlineCourses(parsed.onlineCandidates)
                 } else {
-                    0
+                    repository.appendPortalSchedule(parsed, includeOnlineCandidates)
                 }
-                require(addedCount > 0 || upsertedOnline > 0) { "教务课表中的时段与现有课表全部相同" }
-                if (addedCount > 0) {
-                    repository.replaceSchedule(repository.courses.first().let { latest ->
-                        val existingIds = latest.map { it.id }.toSet()
-                        latest + existingCourses.filter { it.id !in existingIds }
-                    }, existingSessions)
-                }
-                addedCount + upsertedOnline
             }
         }
 

@@ -127,8 +127,12 @@ object SecondClassLogic {
     ): SecondClassDashboardState {
         val summary = config.summary
         val rubric = config.rubric
-        val estimatedRecords = records.filter { it.status == SecondClassRecordStatus.ESTIMATED }
         val certifiedRecords = records.filter { it.status == SecondClassRecordStatus.CERTIFIED }
+        val certifiedIds = certifiedRecords.mapTo(mutableSetOf()) { it.id }
+        val estimatedRecords = records.filter {
+            it.status == SecondClassRecordStatus.ESTIMATED &&
+                (it.linkedRecordId.isNullOrBlank() || it.linkedRecordId !in certifiedIds)
+        }
 
         val categories = rubric.categories.map { catRule ->
             val schoolCategoryScaled = categoryScoreFromSummary(summary, catRule.category)
@@ -223,6 +227,68 @@ object SecondClassLogic {
         activity.showInSchedule &&
             activity.schoolStatus != CampusActivityStatus.CANCELLED &&
             parseActivityWindow(activity) != null
+
+    internal fun isConfirmedRegistration(reviewStatus: String): Boolean =
+        reviewStatus == "通过" || reviewStatus.contains("已通过") ||
+            reviewStatus.contains("审核通过") || reviewStatus.contains("报名成功") || reviewStatus.contains("已报名")
+
+    internal data class SyncedActivityUpdate(
+        val activity: CampusActivityEntity,
+        val timeAdded: Boolean,
+        val timeChanged: Boolean
+    )
+
+    internal fun mergeSyncedActivity(
+        existing: CampusActivityEntity,
+        incoming: CampusActivityEntity
+    ): SyncedActivityUpdate {
+        fun reviewNote(note: String): String =
+            note.split(" · ").firstOrNull { it.startsWith("审核：") }.orEmpty()
+
+        val previousReview = reviewNote(existing.note)
+        val mergedNote = when {
+            incoming.note.isBlank() -> existing.note
+            previousReview.isNotBlank() && reviewNote(incoming.note).isBlank() -> "${incoming.note} · $previousReview"
+            else -> incoming.note
+        }
+        val previousWindow = parseActivityWindow(existing)
+        val incomingWindow = parseActivityWindow(incoming)
+        val timeChanged = incomingWindow != null && previousWindow != null && incomingWindow != previousWindow
+        val restored = existing.schoolStatus == CampusActivityStatus.CANCELLED &&
+            incoming.schoolStatus == CampusActivityStatus.REGISTERED &&
+            incomingWindow != null && incoming.showInSchedule
+        val nextStatus = when {
+            incoming.schoolStatus == CampusActivityStatus.CANCELLED -> CampusActivityStatus.CANCELLED
+            restored -> CampusActivityStatus.REGISTERED
+            existing.schoolStatus == CampusActivityStatus.CANCELLED -> CampusActivityStatus.CANCELLED
+            timeChanged -> CampusActivityStatus.RESCHEDULED
+            incoming.schoolStatus == CampusActivityStatus.COMPLETED -> CampusActivityStatus.COMPLETED
+            else -> existing.schoolStatus
+        }
+        val cancelled = nextStatus == CampusActivityStatus.CANCELLED
+        val newlyEligible = incoming.showInSchedule && incomingWindow != null &&
+            (previousWindow == null || restored || !isConfirmedRegistration(previousReview.removePrefix("审核：")))
+        return SyncedActivityUpdate(
+            activity = existing.copy(
+                schoolEventId = existing.schoolEventId ?: incoming.schoolEventId,
+                title = incoming.title,
+                category = incoming.category,
+                subCategory = incoming.subCategory.ifBlank { existing.subCategory },
+                registeredAt = incoming.registeredAt.ifBlank { existing.registeredAt },
+                date = if (incomingWindow != null) incoming.date else existing.date,
+                startTime = if (incomingWindow != null) incoming.startTime else existing.startTime,
+                endTime = if (incomingWindow != null) incoming.endTime else existing.endTime,
+                location = incoming.location.ifBlank { existing.location },
+                schoolStatus = nextStatus,
+                showInSchedule = !cancelled && (existing.showInSchedule || newlyEligible),
+                reminderEnabled = !cancelled && existing.reminderEnabled,
+                remindEvaluate = !cancelled && existing.remindEvaluate,
+                note = mergedNote
+            ),
+            timeAdded = incomingWindow != null && previousWindow == null,
+            timeChanged = timeChanged
+        )
+    }
 
     /** Splits activities into (pendingArrangement / 待安排, scheduled / 已排期). */
     fun partitionActivities(

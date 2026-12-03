@@ -96,6 +96,8 @@ fun CourseEditorDialog(
     var name by remember { mutableStateOf(course?.name.orEmpty()) }
     var teacher by remember { mutableStateOf(course?.teacher.orEmpty()) }
     var location by remember { mutableStateOf(course?.location.orEmpty()) }
+    var courseCode by remember(course?.id) { mutableStateOf(course?.courseCode.orEmpty()) }
+    var teachingClass by remember(course?.id) { mutableStateOf(course?.teachingClass.orEmpty()) }
     var platform by remember { mutableStateOf(course?.platform.orEmpty()) }
     var startWeekText by remember { mutableStateOf((course?.startWeek ?: 1).toString()) }
     var endWeekText by remember { mutableStateOf((course?.endWeek ?: totalWeeks.coerceAtMost(16)).toString()) }
@@ -204,7 +206,9 @@ fun CourseEditorDialog(
                                     deadlineDate = deadlineDate,
                                     completedTasks = course?.completedTasks ?: 0,
                                     totalTasks = course?.totalTasks ?: 0,
-                                    lastCheckedWeek = course?.lastCheckedWeek ?: 0
+                                    lastCheckedWeek = course?.lastCheckedWeek ?: 0,
+                                    courseCode = if (kind == CourseKind.ACTIVITY) course?.courseCode.orEmpty() else courseCode,
+                                    teachingClass = if (kind == CourseKind.ACTIVITY) course?.teachingClass.orEmpty() else teachingClass
                                 )
                                 val result = onSave(input)
                                 error = result.exceptionOrNull()?.message
@@ -305,6 +309,27 @@ fun CourseEditorDialog(
                                     placeholder = { Text("超星学习通") },
                                     singleLine = true,
                                     modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                    if (kind != CourseKind.ACTIVITY) {
+                        item {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(
+                                    value = courseCode,
+                                    onValueChange = { courseCode = it },
+                                    label = { Text("课程代码（选填）") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = teachingClass,
+                                    onValueChange = { teachingClass = it },
+                                    label = { Text("教学班（选填）") },
+                                    supportingText = { Text("教务导入会自动填入，手动建课可留空") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
                                 )
                             }
                         }

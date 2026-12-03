@@ -14,6 +14,13 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
+internal fun secondClassRecordsToUnlink(
+    records: List<SecondClassRecordEntity>,
+    deletedId: String
+): List<SecondClassRecordEntity> =
+    records.filter { it.id != deletedId && it.linkedRecordId == deletedId }
+        .map { it.copy(linkedRecordId = null) }
+
 class ScheduleConverters {
     @TypeConverter
     fun weeksToString(weeks: List<Int>): String = weeks.joinToString(",")
@@ -282,6 +289,13 @@ abstract class ScheduleDao {
     @Query("DELETE FROM second_class_records WHERE id = :id")
     abstract suspend fun deleteSecondClassRecord(id: String)
 
+    @Transaction
+    open suspend fun deleteSecondClassRecordAndUnlink(id: String) {
+        val updatedRecords = secondClassRecordsToUnlink(getSecondClassRecordsOnce(), id)
+        if (updatedRecords.isNotEmpty()) upsertSecondClassRecords(updatedRecords)
+        deleteSecondClassRecord(id)
+    }
+
     @Query("DELETE FROM campus_activities WHERE id = :id")
     abstract suspend fun deleteCampusActivity(id: String)
 
@@ -406,6 +420,17 @@ abstract class ScheduleDao {
     ) {
         replaceAll(courses, sessions)
         upsertAppConfig(config)
+    }
+
+    @Transaction
+    open suspend fun appendPortalSchedule(
+        courses: List<CourseEntity>,
+        sessions: List<SessionEntity>,
+        config: AppConfigEntity?
+    ) {
+        if (courses.isNotEmpty()) upsertCourses(courses)
+        if (sessions.isNotEmpty()) upsertSessions(sessions)
+        if (config != null) upsertAppConfig(config)
     }
 
     /** Atomically snapshots current semester and applies portal schedule/config update in one transaction. */
@@ -550,10 +575,19 @@ abstract class ScheduleDao {
     }
 
     @Transaction
-    open suspend fun switchEcardAccountAndConfig(config: AppConfigEntity) {
-        deleteAllCardRecords()
-        deleteAllElectricityReadings()
-        upsertAppConfig(config)
+    open suspend fun commitCampusChanges(
+        cardRecords: List<CardRecordEntity>,
+        electricityReading: ElectricityReadingEntity?,
+        config: AppConfigEntity?,
+        clearPreviousAccount: Boolean = false
+    ) {
+        if (clearPreviousAccount) {
+            deleteAllCardRecords()
+            deleteAllElectricityReadings()
+        }
+        if (cardRecords.isNotEmpty()) upsertCardRecords(cardRecords)
+        if (electricityReading != null) upsertElectricityReading(electricityReading)
+        if (config != null) upsertAppConfig(config)
     }
 }
 
@@ -574,7 +608,7 @@ abstract class ScheduleDao {
         SecondClassRecordEntity::class,
         CampusActivityEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = true
 )
 @TypeConverters(ScheduleConverters::class)
@@ -826,6 +860,13 @@ abstract class KeJianDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `courses` ADD COLUMN `courseCode` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `courses` ADD COLUMN `teachingClass` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun create(context: Context): KeJianDatabase =
             Room.databaseBuilder(context, KeJianDatabase::class.java, "kejian.db")
                 .addMigrations(
@@ -836,7 +877,8 @@ abstract class KeJianDatabase : RoomDatabase() {
                     MIGRATION_5_6,
                     MIGRATION_6_7,
                     MIGRATION_7_8,
-                    MIGRATION_8_9
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
                 )
                 .build()
     }

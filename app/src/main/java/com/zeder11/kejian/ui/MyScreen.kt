@@ -1,6 +1,7 @@
 package com.zeder11.kejian.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -95,7 +96,6 @@ import com.zeder11.kejian.data.fengxianPeriodTimes
 import com.zeder11.kejian.data.xuhuiPeriodTimes
 import com.zeder11.kejian.logic.ScheduleLogic
 import com.zeder11.kejian.reminder.ReminderScheduler
-import com.zeder11.kejian.sit.EcardPaymentCodeClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -114,9 +114,27 @@ fun MyScreen(
     message: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val checkingUpdate by viewModel.checkingUpdate.collectAsState()
-    val autoCheckUpdateEnabled by viewModel.autoCheckUpdateEnabled.collectAsState()
+    fun openFilePicker(launch: () -> Unit): Boolean {
+        val opened = ExternalAppHelper.tryLaunch(launch)
+        if (!opened) message("无法打开系统文件选择器，请检查文件管理应用是否可用")
+        return opened
+    }
+    var reminderPermissions by remember(context) { mutableStateOf(readReminderPermissions(context)) }
+    DisposableEffect(lifecycleOwner, context, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val updated = readReminderPermissions(context)
+                if (updated != reminderPermissions) {
+                    reminderPermissions = updated
+                    viewModel.refreshReminders()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var confirmClear by remember { mutableStateOf(false) }
     var confirmSample by remember { mutableStateOf(false) }
     var csvPreview by remember { mutableStateOf<CsvImportPreview?>(null) }
@@ -202,7 +220,11 @@ fun MyScreen(
             )
         }
         item { AppearanceCard(state, viewModel, message) }
-        item { ReminderCard(state, viewModel, message) }
+        item {
+            ReminderCard(state, viewModel, reminderPermissions, message) { granted ->
+                reminderPermissions = reminderPermissions.copy(canNotify = granted)
+            }
+        }
         item { ScheduleOverridesCard(state, onManageOverrides) }
         item { ExamsCard(state, onEditExam) }
         item {
@@ -250,21 +272,26 @@ fun MyScreen(
             SettingsCard(title = "数据与备份", subtitle = "备份、导入与导出") {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        onClick = { exportLauncher.launch("课间备份-${LocalDate.now()}.json") },
+                        onClick = { openFilePicker { exportLauncher.launch("课间备份-${LocalDate.now()}.json") } },
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Filled.FileDownload, contentDescription = null)
                         Spacer(Modifier.width(5.dp))
                         Text("导出备份")
                     }
-                    OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }, modifier = Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = {
+                            openFilePicker { importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(Icons.Filled.FileUpload, contentDescription = null)
                         Spacer(Modifier.width(5.dp))
                         Text("恢复备份")
                     }
                 }
                 OutlinedButton(
-                    onClick = { icsExportLauncher.launch("课间课表-${state.settings.firstWeekMonday}.ics") },
+                    onClick = { openFilePicker { icsExportLauncher.launch("课间课表-${state.settings.firstWeekMonday}.ics") } },
                     modifier = Modifier.fillMaxWidth()
                 ) { Text("导出日历文件") }
                 Text(
@@ -301,7 +328,7 @@ fun MyScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { csvTemplateLauncher.launch("课间课表模板.csv") },
+                            onClick = { openFilePicker { csvTemplateLauncher.launch("课间课表模板.csv") } },
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Filled.TableChart, contentDescription = null)
@@ -309,7 +336,11 @@ fun MyScreen(
                             Text("CSV 模板")
                         }
                         OutlinedButton(
-                            onClick = { csvImportLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/csv", "application/octet-stream")) },
+                            onClick = {
+                                openFilePicker {
+                                    csvImportLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/csv", "application/octet-stream"))
+                                }
+                            },
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(Icons.Filled.FileUpload, contentDescription = null)
@@ -331,7 +362,8 @@ fun MyScreen(
             }
         }
         item {
-            val editionSuffix = if (EcardPaymentCodeClient.hasKey()) " · 自用版" else ""
+            val updatesEnabled = AppUpdateChecker.isEnabledForBuild()
+            val editionSuffix = if (updatesEnabled) "" else " · 自用版"
             Column(
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -346,34 +378,38 @@ fun MyScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text("启动时每日自动检查更新", modifier = Modifier.weight(1f))
-                    Switch(
-                        checked = autoCheckUpdateEnabled,
-                        onCheckedChange = { viewModel.setAutoCheckUpdateEnabled(it, message) },
-                        modifier = Modifier.semantics { contentDescription = "启动时每日自动检查更新" }
-                    )
-                }
-                OutlinedButton(
-                    onClick = { viewModel.checkForUpdates(manual = true, onMessage = message) },
-                    enabled = !checkingUpdate
-                ) {
-                    if (checkingUpdate) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
+                if (updatesEnabled) {
+                    val checkingUpdate by viewModel.checkingUpdate.collectAsState()
+                    val autoCheckUpdateEnabled by viewModel.autoCheckUpdateEnabled.collectAsState()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text("启动时每日自动检查更新", modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = autoCheckUpdateEnabled,
+                            onCheckedChange = { viewModel.setAutoCheckUpdateEnabled(it, message) },
+                            modifier = Modifier.semantics { contentDescription = "启动时每日自动检查更新" }
+                        )
                     }
-                    Text(if (checkingUpdate) "正在检查更新…" else "检查更新")
-                }
-                TextButton(onClick = {
-                    if (!openAppUpdateUrl(context, AppUpdateChecker.GITHUB_RELEASES_PAGE)) {
-                        message("无法打开浏览器，请安装或启用浏览器后重试。")
+                    OutlinedButton(
+                        onClick = { viewModel.checkForUpdates(manual = true, onMessage = message) },
+                        enabled = !checkingUpdate
+                    ) {
+                        if (checkingUpdate) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(if (checkingUpdate) "正在检查更新…" else "检查更新")
                     }
-                }) {
-                    Text("前往 GitHub Releases")
+                    TextButton(onClick = {
+                        if (!openAppUpdateUrl(context, AppUpdateChecker.GITHUB_RELEASES_PAGE)) {
+                            message("无法打开浏览器，请安装或启用浏览器后重试。")
+                        }
+                    }) {
+                        Text("前往 GitHub Releases")
+                    }
                 }
             }
         }
@@ -412,7 +448,9 @@ fun MyScreen(
             onDismiss = { viewingArchiveId = null },
             onExportIcs = {
                 pendingArchiveIcsExportId = archive.id
-                archiveIcsExportLauncher.launch("课间-${archive.name}.ics")
+                if (!openFilePicker { archiveIcsExportLauncher.launch("课间-${archive.name}.ics") }) {
+                    pendingArchiveIcsExportId = null
+                }
             },
             onDelete = {
                 viewModel.deleteArchivedSemester(archive.id)
@@ -612,37 +650,36 @@ private fun ExamsCard(state: UiState, onEditExam: (ExamEntity?) -> Unit) {
 
 private enum class PendingNotificationAction { ENABLE_CLASS, ENABLE_EXAM }
 
+private data class ReminderPermissions(val canNotify: Boolean, val canUseExactAlarms: Boolean, val batteryUnrestricted: Boolean)
+
+private fun readReminderPermissions(context: Context) = ReminderPermissions(
+    canNotify = ReminderScheduler.canPostNotifications(context),
+    canUseExactAlarms = ReminderScheduler.canScheduleExactAlarms(context),
+    batteryUnrestricted = ReminderScheduler.isIgnoringBatteryOptimizations(context)
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReminderCard(state: UiState, viewModel: AppViewModel, message: (String) -> Unit) {
+private fun ReminderCard(
+    state: UiState,
+    viewModel: AppViewModel,
+    permissions: ReminderPermissions,
+    message: (String) -> Unit,
+    onNotificationPermissionChanged: (Boolean) -> Unit
+) {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    var hasNotificationPermission by remember { mutableStateOf(ReminderScheduler.canPostNotifications(context)) }
-    var hasExactAlarm by remember { mutableStateOf(ReminderScheduler.canScheduleExactAlarms(context)) }
-    var isBatteryUnrestricted by remember { mutableStateOf(ReminderScheduler.isIgnoringBatteryOptimizations(context)) }
+    val (hasNotificationPermission, hasExactAlarm, isBatteryUnrestricted) = permissions
     var pendingAction by remember { mutableStateOf<PendingNotificationAction?>(null) }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                hasNotificationPermission = ReminderScheduler.canPostNotifications(context)
-                hasExactAlarm = ReminderScheduler.canScheduleExactAlarms(context)
-                isBatteryUnrestricted = ReminderScheduler.isIgnoringBatteryOptimizations(context)
-                viewModel.refreshReminders()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        hasNotificationPermission = granted || ReminderScheduler.canPostNotifications(context)
+        val canNotify = granted || ReminderScheduler.canPostNotifications(context)
+        onNotificationPermissionChanged(canNotify)
         val action = pendingAction
         pendingAction = null
-        if (hasNotificationPermission) {
+        if (canNotify) {
             scope.launch {
                 when (action) {
                     PendingNotificationAction.ENABLE_CLASS -> {
@@ -658,6 +695,14 @@ private fun ReminderCard(state: UiState, viewModel: AppViewModel, message: (Stri
             }
         } else {
             message("需要通知权限才能发送提醒")
+        }
+    }
+
+    fun requestNotificationPermission(action: PendingNotificationAction) {
+        pendingAction = action
+        if (!ExternalAppHelper.tryLaunch { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }) {
+            pendingAction = null
+            message("无法弹出通知授权，请在系统设置中允许通知")
         }
     }
 
@@ -701,14 +746,13 @@ private fun ReminderCard(state: UiState, viewModel: AppViewModel, message: (Stri
                             message("已关闭课前提醒")
                         }
                     } else if (ReminderScheduler.canPostNotifications(context)) {
-                        hasNotificationPermission = true
+                        onNotificationPermissionChanged(true)
                         scope.launch {
                             viewModel.saveReminderSettings(current.copy(enabled = true))
                             message("已开启课前提醒")
                         }
                     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        pendingAction = PendingNotificationAction.ENABLE_CLASS
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        requestNotificationPermission(PendingNotificationAction.ENABLE_CLASS)
                     } else {
                         message("请在系统设置中允许通知")
                     }
@@ -758,14 +802,13 @@ private fun ReminderCard(state: UiState, viewModel: AppViewModel, message: (Stri
                             message("已关闭考试提醒")
                         }
                     } else if (ReminderScheduler.canPostNotifications(context)) {
-                        hasNotificationPermission = true
+                        onNotificationPermissionChanged(true)
                         scope.launch {
                             viewModel.saveReminderSettings(current.copy(examReminderEnabled = true))
                             message("已开启考试提醒")
                         }
                     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        pendingAction = PendingNotificationAction.ENABLE_EXAM
-                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        requestNotificationPermission(PendingNotificationAction.ENABLE_EXAM)
                     } else {
                         message("请在系统设置中允许通知")
                     }
@@ -941,7 +984,9 @@ private fun ReminderCard(state: UiState, viewModel: AppViewModel, message: (Stri
                 val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                     putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
                 }
-                context.startActivity(intent)
+                if (!ExternalAppHelper.openSettings(context, intent)) {
+                    message("无法打开设置，请在系统应用设置中允许通知")
+                }
             }) { Text("去系统设置开启通知权限") }
         }
 
@@ -957,7 +1002,9 @@ private fun ReminderCard(state: UiState, viewModel: AppViewModel, message: (Stri
                     val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
                         data = Uri.parse("package:${context.packageName}")
                     }
-                    context.startActivity(intent)
+                    if (!ExternalAppHelper.openSettings(context, intent)) {
+                        message("无法打开设置，请在系统应用设置中允许精确闹钟")
+                    }
                 }) { Text("去授权") }
             }
         }
@@ -1050,6 +1097,12 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
             }
         }
     }
+    fun chooseBackground() {
+        val opened = ExternalAppHelper.tryLaunch {
+            pickMediaLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+        if (!opened) message("无法打开系统照片选择器，请检查相册或文件管理应用是否可用")
+    }
     val previewBitmap by produceState<ImageBitmap?>(
         initialValue = null,
         key1 = appearance.backgroundImagePath
@@ -1085,7 +1138,7 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                 modifier = Modifier.semantics { contentDescription = "启用自定义背景" },
                 onCheckedChange = { checked ->
                     if (checked && previewBitmap == null) {
-                        pickMediaLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        chooseBackground()
                     } else {
                         scope.launch {
                             viewModel.saveAppearanceSettings(appearance.copy(customBackgroundEnabled = checked))
@@ -1125,9 +1178,7 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
-                onClick = {
-                    pickMediaLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                },
+                onClick = { chooseBackground() },
                 modifier = Modifier.weight(1f)
             ) {
                 Text(if (currentPreview == null) "从相册选择背景图" else "更换图片")
@@ -1479,9 +1530,10 @@ private fun SemesterAndPeriodsCard(
                             onClick = { periods = periods.dropLast(1) },
                             modifier = Modifier.weight(1f)
                         ) { Text("删最后一节") }
+                        val nextSuggested = ScheduleLogic.suggestNextPeriodTime(periods)
                         OutlinedButton(
-                            enabled = periods.size < 20,
-                            onClick = { periods = periods + nextPeriodTime(periods) },
+                            enabled = periods.size < 20 && nextSuggested != null,
+                            onClick = { nextSuggested?.let { periods = periods + it } },
                             modifier = Modifier.weight(1f)
                         ) { Text("加一节") }
                     }
@@ -1556,15 +1608,4 @@ private fun SettingsCard(
             }
         }
     }
-}
-
-private fun nextPeriodTime(periods: List<PeriodTime>): PeriodTime {
-    val nextIndex = periods.size + 1
-    val lastEnd = periods.lastOrNull()?.let { runCatching { LocalTime.parse(it.end) }.getOrNull() }
-    if (lastEnd != null && lastEnd.isBefore(LocalTime.of(23, 5))) {
-        val start = lastEnd.plusMinutes(10)
-        val end = start.plusMinutes(45)
-        if (end.isAfter(start)) return PeriodTime(nextIndex, start.toString().take(5), end.toString().take(5))
-    }
-    return PeriodTime(nextIndex, "23:00", "23:45")
 }

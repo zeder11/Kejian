@@ -39,22 +39,24 @@ class ReminderReceiver : BroadcastReceiver() {
 
         if (kind == ReminderScheduler.KIND_TEST_BG) {
             val nowMillis = System.currentTimeMillis()
-            ReminderScheduler.postLiveClassNotification(
-                context = context,
-                title = "后台测试通知已送达 · 课间",
-                body = "本次 10 秒后台测试通知已送达（实际课程与考试排程请查看「我的 → 提醒」下次提醒时间）。",
-                shortIslandTitle = "测试通知·送达",
-                detailText = "本次 10 秒后台测试已送达",
-                notificationId = ReminderScheduler.TEST_CLASS_NOTIFICATION_ID,
-                channelId = ReminderScheduler.PRE_CLASS_LIVE_CHANNEL_ID,
-                targetEpochMillis = nowMillis + 15 * 60_000L,
-                startEpochMillis = nowMillis,
-                endEpochMillis = nowMillis + 15 * 60_000L,
-                dismissLabel = "知道了",
-                promotedLive = true,
-                xiaomiFocusEnabled = xiaomiFocusEnabled,
-                timeoutAfterMillis = 120_000L
-            )
+            runIsolated {
+                ReminderScheduler.postLiveClassNotification(
+                    context = context,
+                    title = "后台测试通知已送达 · 课间",
+                    body = "本次 10 秒后台测试通知已送达（实际课程与考试排程请查看「我的 → 提醒」下次提醒时间）。",
+                    shortIslandTitle = "测试通知·送达",
+                    detailText = "本次 10 秒后台测试已送达",
+                    notificationId = ReminderScheduler.TEST_CLASS_NOTIFICATION_ID,
+                    channelId = ReminderScheduler.PRE_CLASS_LIVE_CHANNEL_ID,
+                    targetEpochMillis = nowMillis + 15 * 60_000L,
+                    startEpochMillis = nowMillis,
+                    endEpochMillis = nowMillis + 15 * 60_000L,
+                    dismissLabel = "知道了",
+                    promotedLive = true,
+                    xiaomiFocusEnabled = xiaomiFocusEnabled,
+                    timeoutAfterMillis = 120_000L
+                )
+            }
             return
         }
 
@@ -139,7 +141,6 @@ class ReminderReceiver : BroadcastReceiver() {
         }
 
         val startMillis = intent.getLongExtra(ReminderScheduler.EXTRA_COURSE_START_MILLIS, 0L).takeIf { it > 0L }
-        val endMillis = intent.getLongExtra(ReminderScheduler.EXTRA_COURSE_END_MILLIS, 0L).takeIf { it > 0L }
         val title: String
         val body: String
         val shortTitle: String
@@ -202,27 +203,30 @@ class ReminderReceiver : BroadcastReceiver() {
         val pending = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                ReminderScheduler.postLiveClassNotification(
-                    context = context,
-                    title = title,
-                    body = body,
-                    shortIslandTitle = shortTitle,
-                    detailText = detailText,
-                    notificationId = notificationId,
-                    channelId = channelId,
-                    targetEpochMillis = if (isClass) startMillis else null,
-                    startEpochMillis = System.currentTimeMillis(),
-                    endEpochMillis = endMillis,
-                    progressPercent = null,
-                    dismissLabel = if (isClass) "我已到达" else null,
-                    promotedLive = isClass,
-                    xiaomiFocusEnabled = xiaomiFocusEnabled,
-                    timeoutAfterMillis = if (isClass) {
-                        startMillis?.let { (it - System.currentTimeMillis() + 60_000L).coerceAtLeast(60_000L) }
-                    } else {
-                        null
-                    }
-                )
+                runIsolated {
+                    val postedAt = System.currentTimeMillis()
+                    ReminderScheduler.postLiveClassNotification(
+                        context = context,
+                        title = title,
+                        body = body,
+                        shortIslandTitle = shortTitle,
+                        detailText = detailText,
+                        notificationId = notificationId,
+                        channelId = channelId,
+                        targetEpochMillis = if (isClass) startMillis else null,
+                        startEpochMillis = if (isClass) postedAt else null,
+                        endEpochMillis = if (isClass) startMillis else null,
+                        progressPercent = null,
+                        dismissLabel = if (isClass) "我已到达" else null,
+                        promotedLive = isClass,
+                        xiaomiFocusEnabled = xiaomiFocusEnabled,
+                        timeoutAfterMillis = if (isClass) {
+                            startMillis?.let { (it - postedAt + 60_000L).coerceAtLeast(60_000L) }
+                        } else {
+                            null
+                        }
+                    )
+                }
                 runIsolated { KeJianWidgetProvider.updateAll(context) }
                 // Only resync the 14-day alarm window when stale (>= 3 days) to avoid waking & re-registering 160+ alarms on every class.
                 runIsolated { ReminderScheduler.syncIfWindowStale(context, LocalDateTime.now()) }

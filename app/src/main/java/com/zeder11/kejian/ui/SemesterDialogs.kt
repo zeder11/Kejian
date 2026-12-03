@@ -71,6 +71,7 @@ import com.zeder11.kejian.data.BackupImportPreview
 import com.zeder11.kejian.data.BackupSecondClassRestoreMode
 import com.zeder11.kejian.data.CourseKind
 import com.zeder11.kejian.data.CsvImportPreview
+import com.zeder11.kejian.data.CsvScheduleCodec
 import com.zeder11.kejian.data.DayOverrideType
 import com.zeder11.kejian.data.PeriodTime
 import com.zeder11.kejian.data.SampleData
@@ -78,7 +79,9 @@ import com.zeder11.kejian.data.SemesterSettings
 import com.zeder11.kejian.data.fengxianPeriodTimes
 import com.zeder11.kejian.data.xuhuiPeriodTimes
 import com.zeder11.kejian.logic.ScheduleLogic
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
 
@@ -276,9 +279,12 @@ internal fun StartNewSemesterDialog(
                         OutlinedButton(
                             enabled = !busy,
                             onClick = {
-                                csvPickerLauncher.launch(
-                                    arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/csv", "application/octet-stream")
-                                )
+                                val opened = ExternalAppHelper.tryLaunch {
+                                    csvPickerLauncher.launch(
+                                        arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/csv", "application/octet-stream")
+                                    )
+                                }
+                                if (!opened) errorText = "无法打开系统文件选择器，请检查文件管理应用是否可用"
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -365,21 +371,30 @@ internal fun StartNewSemesterDialog(
                             errorText = "请填写旧学期的归档名称"
                             return@Button
                         }
-                        if (useCsv && (csvPreview == null || csvPreview!!.validCount == 0)) {
-                            errorText = if (csvPreview == null) {
-                                "请先选择一个有效的 CSV 课表文件并完成解析预览"
-                            } else {
-                                "该 CSV 中没有可导入的有效课程行，请检查后重新选择"
+                        if (!useCsv) {
+                            previewStep = true
+                            return@Button
+                        }
+                        val preview = csvPreview
+                        if (preview == null) {
+                            errorText = "请先选择一个有效的 CSV 课表文件并完成解析预览"
+                            return@Button
+                        }
+                        busy = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.Default) {
+                                    CsvScheduleCodec.prepareNewSemesterImport(preview, validSettings)
+                                }
+                                if (useCsv && csvPreview === preview) previewStep = true
+                            } catch (invalid: IllegalArgumentException) {
+                                if (useCsv && csvPreview === preview) {
+                                    errorText = invalid.message ?: "无法导入所选 CSV，请重新选择"
+                                }
+                            } finally {
+                                busy = false
                             }
-                            return@Button
                         }
-                        if (useCsv && csvPreview != null &&
-                            csvPreview!!.rows.filter { it.isValid }.mapNotNull { it.endPeriod }.maxOrNull()?.let { it > validSettings.periods.size } == true
-                        ) {
-                            errorText = "所选作息节数少于 CSV 课表最大节次，请重新选择 CSV"
-                            return@Button
-                        }
-                        previewStep = true
                     }
                 ) { Text("预览切换") }
             } else {

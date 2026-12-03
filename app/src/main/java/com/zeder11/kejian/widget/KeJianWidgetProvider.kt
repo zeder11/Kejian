@@ -16,6 +16,8 @@ import com.zeder11.kejian.logic.CampusLogic
 import com.zeder11.kejian.logic.ScheduleLogic
 import com.zeder11.kejian.ui.weekdayName
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -35,7 +37,7 @@ class KeJianWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        suspend fun updateAll(context: Context) {
+        suspend fun updateAll(context: Context) = withContext(Dispatchers.IO) {
             val manager = AppWidgetManager.getInstance(context)
             suspend fun runIsolated(block: suspend () -> Unit) {
                 try {

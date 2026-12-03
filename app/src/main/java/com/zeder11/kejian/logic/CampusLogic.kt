@@ -41,7 +41,7 @@ object CampusLogic {
     fun parseScoreNumeric(scoreText: String): Double? {
         val trimmed = scoreText.trim()
         if (trimmed.isBlank()) return null
-        trimmed.toDoubleOrNull()?.let { return it.coerceIn(0.0, 150.0) }
+        trimmed.toDoubleOrNull()?.takeIf { it.isFinite() }?.let { return it.coerceIn(0.0, 150.0) }
         return when {
             trimmed in setOf("优秀", "优", "A+", "A") -> 95.0
             trimmed in setOf("A-", "B+") -> 87.0
@@ -180,13 +180,14 @@ object CampusLogic {
         val latest = chronological.last().second
         var consumedSum = 0.0
         var hoursSum = 0.0
-        for (i in 1 until chronological.size) {
-            val (tPrev, prev) = chronological[i - 1]
-            val (tCurr, curr) = chronological[i]
+        val roomReadings = chronological.filter { it.second.roomLabel.trim() == latest.roomLabel.trim() }
+        for (i in 1 until roomReadings.size) {
+            val (tPrev, prev) = roomReadings[i - 1]
+            val (tCurr, curr) = roomReadings[i]
             val deltaKwh = prev.remainingKwh - curr.remainingKwh
             val minutes = Duration.between(tPrev, tCurr).toMinutes()
-            // Ignore top-up jumps (delta <= 0) or ultra-short sub-hour test taps
-            if (deltaKwh > 0.0 && minutes >= 60 && !curr.note.contains("充值")) {
+            val paidElectricity = curr.note.contains("充值") || curr.note.contains("缴电费") || curr.note.contains("交电费")
+            if (deltaKwh > 0.0 && minutes >= 60 && !paidElectricity) {
                 consumedSum += deltaKwh
                 hoursSum += minutes / 60.0
             }
@@ -262,6 +263,17 @@ object CampusLogic {
         val accountSwitched: Boolean
     )
 
+    internal fun resetEcardProfile(profile: CampusProfile, studentId: String): CampusProfile = profile.copy(
+        studentId = studentId,
+        cardNumber = "",
+        cardBalance = 0.0,
+        cardLastUpdated = "",
+        billsLastUpdated = "",
+        electricityLastUpdated = "",
+        lastSyncIncompleteHint = "",
+        dormRoomLabel = ""
+    )
+
     fun mergeEcardSyncProfile(
         current: CampusProfile,
         cleanStudentId: String,
@@ -277,16 +289,7 @@ object CampusLogic {
             current.studentId.isNotBlank() &&
             current.studentId != cleanStudentId
         val base = if (accountSwitched) {
-            current.copy(
-                studentId = cleanStudentId,
-                cardNumber = "",
-                cardBalance = 0.0,
-                cardLastUpdated = "",
-                billsLastUpdated = "",
-                electricityLastUpdated = "",
-                lastSyncIncompleteHint = "",
-                dormRoomLabel = ""
-            )
+            resetEcardProfile(current, cleanStudentId)
         } else {
             current
         }

@@ -66,6 +66,12 @@ data class MergedPortalSchedule(
     val ambiguousCourseIds: Set<String> = emptySet()
 )
 
+internal data class PortalScheduleAppend(
+    val courses: List<CourseEntity>,
+    val sessions: List<SessionEntity>,
+    val itemCount: Int
+)
+
 data class PortalImportImpact(
     val ambiguousCourseIds: Set<String>,
     val adjustments: List<SessionExceptionEntity>,
@@ -245,13 +251,15 @@ object SitPortalParser {
     /** Parses Zhengfang `xskbcx_cxXsgrkb` JSON (`kbList` + `sjkList`) into KeJian courses & sessions. */
     fun parseZhengfangScheduleJson(rawJson: String, settings: SemesterSettings): Result<ParsedPortalSchedule> = runCatching {
         val root = json.parseToJsonElement(rawJson)
+        val practice = (root as? JsonObject)?.get("sjkList") as? JsonArray
         val array = when {
             root is JsonObject && root["kbList"] is JsonArray -> root["kbList"]!!.jsonArray
             root is JsonObject && root["items"] is JsonArray -> root["items"]!!.jsonArray
             root is JsonArray -> root
+            !practice.isNullOrEmpty() -> emptyList()
             else -> error("未在返回数据中找到课表列表 (kbList)")
         }
-        if (array.isEmpty()) error("当前学期课表为空")
+        if (array.isEmpty() && practice.isNullOrEmpty()) error("当前学期课表为空")
 
         val coursesByKey = linkedMapOf<String, CourseEntity>()
         val sessions = mutableListOf<SessionEntity>()
@@ -262,11 +270,22 @@ object SitPortalParser {
         var nextColor = 0
         var maxParsedWeek = settings.totalWeeks
 
+        fun addOnlineCandidate(candidate: CourseEntity) {
+            val key = candidate.portalSectionId ?: "${candidate.name}|${candidate.teacher}"
+            val current = onlineCandidatesBySection[key]
+            onlineCandidatesBySection[key] = current?.copy(
+                courseCode = current.courseCode.ifBlank { candidate.courseCode },
+                teachingClass = current.teachingClass.ifBlank { candidate.teachingClass }
+            ) ?: candidate
+        }
+
         for (el in array) {
             val obj = el as? JsonObject ?: continue
             val name = obj.str("kcmc").trim()
             val teacher = obj.str("xm").ifBlank { obj.str("jsxm") }.trim()
             val sectionId = obj.str("jxb_id").trim().ifBlank { null }
+            val courseCode = obj.zhengfangCourseCode()
+            val teachingClass = obj.zhengfangTeachingClass()
             val location = obj.str("cdmc").ifBlank { obj.str("jxdd") }.ifBlank { obj.str("skdd") }.trim()
             val weekday = parseWeekday(obj)
             val jcs = obj.str("jcs").ifBlank { obj.str("jc") }.ifBlank { obj.str("jcor") }
@@ -274,9 +293,11 @@ object SitPortalParser {
             val weekParsed = parseZhengfangWeeks(zcd, settings.totalWeeks)
             if (name.isBlank() || weekday == null) {
                 if (name.isNotBlank() && (isLikelyOnlineCourse(name, location, zcd) || zcd.isNotBlank())) {
-                    onlineCandidatesBySection.putIfAbsent(
-                        sectionId ?: "$name|$teacher",
-                        buildOnlineCourseCandidate(name, teacher, location, weekParsed?.second, settings.totalWeeks, nextColor++, sectionId)
+                    addOnlineCandidate(
+                        buildOnlineCourseCandidate(
+                            name, teacher, location, weekParsed?.second, settings.totalWeeks, nextColor++,
+                            sectionId, courseCode, teachingClass
+                        )
                     )
                 } else {
                     skipped++
@@ -287,9 +308,11 @@ object SitPortalParser {
             val periods = parsePeriods(jcs, settings.periods.size)
             if (periods == null || weekParsed == null) {
                 if (isLikelyOnlineCourse(name, location, zcd)) {
-                    onlineCandidatesBySection.putIfAbsent(
-                        sectionId ?: "$name|$teacher",
-                        buildOnlineCourseCandidate(name, teacher, location, weekParsed?.second, settings.totalWeeks, nextColor++, sectionId)
+                    addOnlineCandidate(
+                        buildOnlineCourseCandidate(
+                            name, teacher, location, weekParsed?.second, settings.totalWeeks, nextColor++,
+                            sectionId, courseCode, teachingClass
+                        )
                     )
                 } else {
                     skipped++
@@ -300,16 +323,20 @@ object SitPortalParser {
             weekParsed.second.maxOrNull()?.let { if (it > maxParsedWeek) maxParsedWeek = it }
 
             val courseKey = listOf(name, teacher, location, sectionId.orEmpty()).joinToString("|")
-            val course = coursesByKey.getOrPut(courseKey) {
-                CourseEntity(
-                    id = UUID.randomUUID().toString(),
-                    name = name,
-                    teacher = teacher,
-                    location = location,
-                    colorIndex = nextColor++ % 6,
-                    portalSectionId = sectionId
-                )
-            }
+            val current = coursesByKey[courseKey]
+            val course = current?.copy(
+                courseCode = current.courseCode.ifBlank { courseCode },
+                teachingClass = current.teachingClass.ifBlank { teachingClass }
+            ) ?: CourseEntity(
+                name = name,
+                teacher = teacher,
+                location = location,
+                colorIndex = nextColor++ % 6,
+                portalSectionId = sectionId,
+                courseCode = courseCode,
+                teachingClass = teachingClass
+            )
+            coursesByKey[courseKey] = course
             val session = SessionEntity(
                 id = UUID.randomUUID().toString(),
                 courseId = course.id,
@@ -329,38 +356,45 @@ object SitPortalParser {
             }
         }
 
-        val practiceNotes = if (root is JsonObject && root["sjkList"] is JsonArray) {
-            root["sjkList"]!!.jsonArray.mapNotNull { el ->
-                val obj = el as? JsonObject ?: return@mapNotNull null
-                val name = obj.str("kcmc").ifBlank { obj.str("sjkcgs") }.trim()
-                if (name.isBlank()) return@mapNotNull null
-                val teacher = obj.str("jsxm").ifBlank { obj.str("xm") }.trim()
-                val weeks = obj.str("qsjsz").ifBlank { obj.str("zcd") }.trim()
-                val extraHint = listOf(obj.str("cdmc"), obj.str("xkbz"), obj.str("kcxzmc"), obj.str("sjkcgs"))
-                    .filter { it.isNotBlank() }.joinToString(" ")
-                val parsedWeeks = parseZhengfangWeeks(weeks, settings.totalWeeks)?.second
-                parsedWeeks?.maxOrNull()?.let { if (it > maxParsedWeek) maxParsedWeek = it }
-                val sectionId = obj.str("jxb_id").trim().ifBlank { null }
-                val cand = buildOnlineCourseCandidate(name, teacher, extraHint, parsedWeeks, settings.totalWeeks, nextColor++, sectionId)
-                val inferred = if (isLikelyOnlineCourse(name, extraHint, weeks)) {
-                    cand
+        val practiceNotes = practice.orEmpty().mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val name = obj.str("kcmc").ifBlank { obj.str("sjkcgs") }.trim()
+            if (name.isBlank()) return@mapNotNull null
+            val teacher = obj.str("jsxm").ifBlank { obj.str("xm") }.trim()
+            val weeks = obj.str("qsjsz").ifBlank { obj.str("zcd") }.trim()
+            val extraHint = listOf(obj.str("cdmc"), obj.str("xkbz"), obj.str("kcxzmc"), obj.str("sjkcgs"))
+                .filter { it.isNotBlank() }.joinToString(" ")
+            val parsedWeeks = parseZhengfangWeeks(weeks, settings.totalWeeks)?.second
+            parsedWeeks?.maxOrNull()?.let { if (it > maxParsedWeek) maxParsedWeek = it }
+            val sectionId = obj.str("jxb_id").trim().ifBlank { null }
+            val cand = buildOnlineCourseCandidate(
+                name, teacher, extraHint, parsedWeeks, settings.totalWeeks, nextColor++,
+                sectionId, obj.zhengfangCourseCode(), obj.zhengfangTeachingClass()
+            )
+            val inferred = if (isLikelyOnlineCourse(name, extraHint, weeks)) {
+                cand
+            } else {
+                val label = if (listOf("实习", "实训", "课程设计", "毕业设计", "论文").any { "$name $extraHint".contains(it) }) {
+                    "实践环节"
                 } else {
-                    val label = if (listOf("实习", "实训", "课程设计", "毕业设计", "论文").any { "$name $extraHint".contains(it) }) {
-                        "实践环节"
-                    } else {
-                        "无固定时段/网课"
-                    }
-                    cand.copy(platform = label)
+                    "无固定时段/网课"
                 }
-                onlineCandidatesBySection.putIfAbsent(sectionId ?: "$name|$teacher", inferred)
-                listOf(name, teacher, weeks).filter { it.isNotBlank() }.joinToString(" · ")
-            }.distinct()
-        } else {
-            emptyList()
-        }
+                cand.copy(platform = label)
+            }
+            addOnlineCandidate(inferred)
+            listOf(name, teacher, weeks).filter { it.isNotBlank() }.joinToString(" · ")
+        }.distinct()
 
         val usedCourseIds = sessions.map { it.courseId }.toSet()
-        val finalCourses = coursesByKey.values.filter { it.id in usedCourseIds }
+        val finalCourses = coursesByKey.values.filter { it.id in usedCourseIds }.map { course ->
+            val candidate = course.portalSectionId?.let(onlineCandidatesBySection::get)
+            candidate?.let {
+                course.copy(
+                    courseCode = course.courseCode.ifBlank { it.courseCode },
+                    teachingClass = course.teachingClass.ifBlank { it.teachingClass }
+                )
+            } ?: course
+        }
         val onlineCandidates = onlineCandidatesBySection.values.filter { cand ->
             finalCourses.none {
                 if (cand.portalSectionId != null && it.portalSectionId != null) {
@@ -508,7 +542,7 @@ object SitPortalParser {
 
         val apiBalanceYuan = accountObj?.get("balance")?.let { el ->
             val rawStr = (el as? JsonPrimitive)?.contentOrNull?.trim()
-            val num = rawStr?.toDoubleOrNull()
+            val num = rawStr?.toDoubleOrNull()?.takeIf { it.isFinite() }
             when {
                 num == null -> null
                 rawStr.contains('.') -> round2(num)
@@ -516,9 +550,7 @@ object SitPortalParser {
             }
         }
         val domObj = root["dom"] as? JsonObject
-        val domBalanceYuan = domObj?.str("domBalanceText")?.let { txt ->
-            Regex("\\d+(?:\\.\\d{1,2})?").find(txt)?.value?.toDoubleOrNull()?.let(::round2)
-        }
+        val domBalanceYuan = domObj?.str("domBalanceText")?.let(::parseEcardDisplayNumber)
         val balanceYuan = apiBalanceYuan?.takeIf { retcode.isBlank() || retcode == "0" } ?: domBalanceYuan
 
         val studentId = accountObj?.str("stuempno")?.trim()?.ifBlank { null }
@@ -533,8 +565,18 @@ object SitPortalParser {
             val listArray = ecardBillRows(root[billContainerKey]) ?: return EcardFetchStatus.FAILED
             var allRecognized = true
             for (el in listArray) {
-                val record = (el as? JsonObject)?.let(::parseEcardBillItem)
-                if (record == null) allRecognized = false else billsById.putIfAbsent(record.id, record)
+                val item = el as? JsonObject
+                val rawAmount = item?.str("amount")?.toDoubleOrNull()?.takeIf { it.isFinite() }
+                val rawTime = item?.str("paytime")?.ifBlank { item.str("transtime") }.orEmpty()
+                val occurredAt = normalizeEcardDateTime(rawTime)
+                if (item == null || rawAmount == null || occurredAt == null) {
+                    allRecognized = false
+                    continue
+                }
+                val amount = round2(abs(rawAmount))
+                if (amount == 0.0) continue
+                val record = parseEcardBillItem(item, amount, occurredAt)
+                billsById.putIfAbsent(record.id, record)
             }
             return if (allRecognized) reported(section) ?: EcardFetchStatus.PARTIAL else EcardFetchStatus.PARTIAL
         }
@@ -545,12 +587,8 @@ object SitPortalParser {
         val elecPayload = unwrapEcardPayload(electricityResponse?.takeIf {
             ecardResponseCode(it)?.let { code -> code == "0" } ?: true
         })
-        val apiKwh = elecPayload?.str("restElecDegree")?.let { raw ->
-            Regex("\\d+(?:\\.\\d+)?").find(raw)?.value?.toDoubleOrNull()?.let(::round2)
-        }
-        val domKwh = domObj?.str("domElecDegree")?.let { raw ->
-            Regex("\\d+(?:\\.\\d+)?").find(raw)?.value?.toDoubleOrNull()?.let(::round2)
-        }
+        val apiKwh = elecPayload?.str("restElecDegree")?.let(::parseEcardDisplayNumber)
+        val domKwh = domObj?.str("domElecDegree")?.let(::parseEcardDisplayNumber)
         val electricityKwh = apiKwh ?: domKwh
         val roomLabel = listOf(
             root.str("boundRoomName"),
@@ -602,17 +640,16 @@ object SitPortalParser {
         }
     }
 
-    private fun parseEcardBillItem(item: JsonObject): CardRecordEntity? {
-        val rawAmount = item.str("amount").toDoubleOrNull() ?: return null
-        val amount = round2(abs(rawAmount))
-        if (amount <= 0.0) return null
+    private val ecardDisplayNumber = Regex("-?\\d+(?:\\.\\d+)?")
 
+    private fun parseEcardDisplayNumber(raw: String): Double? =
+        ecardDisplayNumber.find(raw)?.value?.toDoubleOrNull()?.takeIf { it.isFinite() }?.let(::round2)
+
+    private fun parseEcardBillItem(item: JsonObject, amount: Double, occurredAt: String): CardRecordEntity {
         val tradeType = item.str("tradetype").trim()
         val shopName = item.str("shopname").trim()
         val billName = item.str("billname").trim()
         val routeInfo = item.str("routeinfo").trim()
-        val rawTime = item.str("paytime").ifBlank { item.str("transtime") }
-        val occurredAt = normalizeEcardDateTime(rawTime) ?: return null
 
         val combinedText = "$shopName $billName $routeInfo"
         val type = when {
@@ -703,7 +740,9 @@ object SitPortalParser {
         weeks: List<Int>?,
         defaultTotalWeeks: Int,
         colorIndex: Int,
-        sectionId: String?
+        sectionId: String?,
+        courseCode: String,
+        teachingClass: String
     ): CourseEntity {
         val startW = (weeks?.minOrNull() ?: 1).coerceAtLeast(1)
         val endW = (weeks?.maxOrNull() ?: defaultTotalWeeks).coerceAtLeast(startW)
@@ -717,9 +756,17 @@ object SitPortalParser {
             platform = inferOnlinePlatform(name, location),
             startWeek = startW,
             endWeek = endW,
-            portalSectionId = sectionId
+            portalSectionId = sectionId,
+            courseCode = courseCode,
+            teachingClass = teachingClass
         )
     }
+
+    private fun JsonObject.zhengfangCourseCode(): String =
+        str("kch").ifBlank { str("kch_id") }.ifBlank { str("kcbh") }.trim()
+
+    private fun JsonObject.zhengfangTeachingClass(): String =
+        str("jxbmc").ifBlank { str("jxb") }.trim()
 
     private fun sessionSignature(s: SessionEntity): String =
         "${s.weekday}_${s.startPeriod}_${s.endPeriod}_${ScheduleLogic.effectiveWeeks(s).sorted().joinToString(",")}"
@@ -799,6 +846,9 @@ object SitPortalParser {
         val added = mutableListOf<CourseEntity>()
         val updated = mutableListOf<CourseEntity>()
         val unchanged = mutableListOf<CourseEntity>()
+        fun sameCourseInfo(incoming: CourseEntity, existing: CourseEntity): Boolean =
+            incoming.courseCode.ifBlank { existing.courseCode } == existing.courseCode &&
+                incoming.teachingClass.ifBlank { existing.teachingClass } == existing.teachingClass
 
         for (incoming in parsed.courses) {
             val matched = scheduledMatches[incoming.id]
@@ -808,8 +858,9 @@ object SitPortalParser {
                 val incomingSigs = parsedSessionsByCourse[incoming.id].orEmpty().map(::sessionSignature).sorted()
                 val existingSigs = existingSessionsByCourse[matched.id].orEmpty().map(::sessionSignature).sorted()
                 val sameMeta = incoming.name.trim() == matched.name.trim() &&
-                    incoming.teacher.trim() == matched.teacher.trim() &&
-                    incoming.location.trim() == matched.location.trim()
+                    incoming.teacher.trim().ifBlank { matched.teacher.trim() } == matched.teacher.trim() &&
+                    incoming.location.trim().ifBlank { matched.location.trim() } == matched.location.trim() &&
+                    sameCourseInfo(incoming, matched)
                 if (sameMeta && incomingSigs == existingSigs) {
                     unchanged += matched
                 } else {
@@ -829,10 +880,11 @@ object SitPortalParser {
                 if (matched == null) {
                     added += incoming
                 } else {
-                    val sameOnline = incoming.teacher.trim() == matched.teacher.trim() &&
-                        incoming.platform.trim() == matched.platform.trim() &&
+                    val sameOnline = incoming.teacher.trim().ifBlank { matched.teacher.trim() } == matched.teacher.trim() &&
+                        incoming.platform.trim().ifBlank { matched.platform.trim() } == matched.platform.trim() &&
                         incoming.startWeek == matched.startWeek &&
-                        incoming.endWeek == matched.endWeek
+                        incoming.endWeek == matched.endWeek &&
+                        sameCourseInfo(incoming, matched)
                     if (sameOnline) {
                         unchanged += matched
                     } else {
@@ -848,6 +900,77 @@ object SitPortalParser {
             unchangedCourses = unchanged,
             removedScheduledCourses = removedScheduled
         )
+    }
+
+    internal fun mergePortalScheduleForAppend(
+        parsed: ParsedPortalSchedule,
+        existingCourses: List<CourseEntity>,
+        existingSessions: List<SessionEntity>,
+        includeOnline: Boolean
+    ): PortalScheduleAppend {
+        val matches = matchPortalCourses(
+            parsed.courses, existingCourses.filter { it.kind == CourseKind.SCHEDULED },
+            parsed.sessions, existingSessions
+        )
+        val courseIdMap = mutableMapOf<String, String>()
+        val coursesToSave = mutableListOf<CourseEntity>()
+        var updatedCourseCount = 0
+        for (incoming in parsed.courses) {
+            val existing = matches[incoming.id]?.takeIf {
+                it.location.trim() == incoming.location.trim() || incoming.location.isBlank()
+            }
+            if (existing == null) {
+                courseIdMap[incoming.id] = incoming.id
+                coursesToSave += incoming
+            } else {
+                courseIdMap[incoming.id] = existing.id
+                val updated = existing.copy(
+                    courseCode = incoming.courseCode.ifBlank { existing.courseCode },
+                    teachingClass = incoming.teachingClass.ifBlank { existing.teachingClass }
+                )
+                if (updated != existing) {
+                    coursesToSave += updated
+                    updatedCourseCount++
+                }
+            }
+        }
+
+        fun sessionKey(session: SessionEntity) = "${session.courseId}|${sessionSignature(session)}"
+        val existingKeys = existingSessions.mapTo(mutableSetOf(), ::sessionKey)
+        val sessionsToSave = parsed.sessions.mapNotNull { incoming ->
+            val candidate = incoming.copy(courseId = courseIdMap[incoming.courseId] ?: incoming.courseId)
+            candidate.takeIf { existingKeys.add(sessionKey(it)) }
+        }
+        val onlineToSave = if (includeOnline) {
+            mergeOnlineCourseCandidates(parsed.onlineCandidates, existingCourses)
+        } else {
+            emptyList()
+        }
+        return PortalScheduleAppend(
+            courses = coursesToSave + onlineToSave,
+            sessions = sessionsToSave,
+            itemCount = sessionsToSave.size + updatedCourseCount + onlineToSave.size
+        )
+    }
+
+    internal fun mergeOnlineCourseCandidates(
+        candidates: List<CourseEntity>,
+        existingCourses: List<CourseEntity>
+    ): List<CourseEntity> {
+        val matches = matchPortalCourses(candidates, existingCourses.filter { it.kind == CourseKind.ONLINE })
+        return candidates.filter { it.name.isNotBlank() }.map { incoming ->
+            val existing = matches[incoming.id]
+            existing?.copy(
+                teacher = incoming.teacher.ifBlank { existing.teacher },
+                platform = incoming.platform.ifBlank { existing.platform },
+                startWeek = incoming.startWeek,
+                endWeek = incoming.endWeek,
+                note = incoming.note.ifBlank { existing.note },
+                portalSectionId = incoming.portalSectionId ?: existing.portalSectionId,
+                courseCode = incoming.courseCode.ifBlank { existing.courseCode },
+                teachingClass = incoming.teachingClass.ifBlank { existing.teachingClass }
+            ) ?: incoming
+        }
     }
 
     fun mergePortalScheduleForReplace(
@@ -870,9 +993,13 @@ object SitPortalParser {
                 courseIdMap[incoming.id] = matched.id
                 incoming.copy(
                     id = matched.id,
+                    teacher = incoming.teacher.ifBlank { matched.teacher },
+                    location = incoming.location.ifBlank { matched.location },
                     colorIndex = matched.colorIndex,
                     note = matched.note,
-                    portalSectionId = incoming.portalSectionId ?: matched.portalSectionId
+                    portalSectionId = incoming.portalSectionId ?: matched.portalSectionId,
+                    courseCode = incoming.courseCode.ifBlank { matched.courseCode },
+                    teachingClass = incoming.teachingClass.ifBlank { matched.teachingClass }
                 )
             } else {
                 courseIdMap[incoming.id] = incoming.id
@@ -911,13 +1038,18 @@ object SitPortalParser {
                 if (matched != null) {
                     incoming.copy(
                         id = matched.id,
+                        teacher = incoming.teacher.ifBlank { matched.teacher },
+                        location = incoming.location.ifBlank { matched.location },
                         colorIndex = matched.colorIndex,
                         note = matched.note,
+                        platform = incoming.platform.ifBlank { matched.platform },
                         deadlineDate = matched.deadlineDate,
                         completedTasks = matched.completedTasks,
                         totalTasks = matched.totalTasks,
                         lastCheckedWeek = matched.lastCheckedWeek,
-                        portalSectionId = incoming.portalSectionId ?: matched.portalSectionId
+                        portalSectionId = incoming.portalSectionId ?: matched.portalSectionId,
+                        courseCode = incoming.courseCode.ifBlank { matched.courseCode },
+                        teachingClass = incoming.teachingClass.ifBlank { matched.teachingClass }
                     )
                 } else {
                     incoming
@@ -1424,7 +1556,7 @@ object SitPortalParser {
             CampusActivityStatus.CANCELLED to false
         reviewStatus.contains("结束") || reviewStatus.contains("完成") ->
             CampusActivityStatus.COMPLETED to false
-        reviewStatus == "通过" || reviewStatus.contains("已通过") || reviewStatus.contains("报名成功") || reviewStatus.contains("已报名") ->
+        SecondClassLogic.isConfirmedRegistration(reviewStatus) ->
             CampusActivityStatus.REGISTERED to true
         // 待审核 / 审核中 / 未识别状态 / 缺失审核状态：保留在活动列表，但不自动加入课表
         else -> CampusActivityStatus.REGISTERED to false

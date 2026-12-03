@@ -6,6 +6,7 @@ import android.provider.DocumentsContract
 import com.zeder11.kejian.BuildConfig
 import com.zeder11.kejian.logic.CampusLogic
 import com.zeder11.kejian.logic.ScheduleLogic
+import com.zeder11.kejian.logic.SecondClassLogic
 import com.zeder11.kejian.sit.EcardFetchStatus
 import com.zeder11.kejian.sit.EcardPaymentCodeClient
 import com.zeder11.kejian.sit.EcardSyncSections
@@ -18,6 +19,7 @@ import com.zeder11.kejian.sit.SecondClassSyncStatus
 import com.zeder11.kejian.sit.SectionSyncOutcome
 import com.zeder11.kejian.sit.SitPortalParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
@@ -477,55 +479,21 @@ class ScheduleRepository(
                     }
                     if (existingMatch == null) {
                         added++
-                        if (!incoming.date.isNullOrBlank() && !incoming.startTime.isNullOrBlank() && !incoming.endTime.isNullOrBlank()) {
+                        if (SecondClassLogic.parseActivityWindow(incoming) != null) {
                             detailEnriched++
                         }
                         activitiesToUpsert += incoming
                     } else {
                         updated++
-                        val incomingHasTime = !incoming.date.isNullOrBlank() &&
-                            !incoming.startTime.isNullOrBlank() &&
-                            !incoming.endTime.isNullOrBlank()
-                        val existingHadTime = !existingMatch.date.isNullOrBlank() &&
-                            !existingMatch.startTime.isNullOrBlank() &&
-                            !existingMatch.endTime.isNullOrBlank()
-                        val timeChanged = incomingHasTime && existingHadTime && (
-                            incoming.date != existingMatch.date ||
-                                incoming.startTime != existingMatch.startTime ||
-                                incoming.endTime != existingMatch.endTime
-                            )
-                        if (incomingHasTime && !existingHadTime) detailEnriched++
-                        if (timeChanged) rescheduled++
-
-                        val nextStatus = when {
-                            incoming.schoolStatus == CampusActivityStatus.CANCELLED -> {
-                                if (existingMatch.schoolStatus != CampusActivityStatus.CANCELLED) cancelled++
-                                CampusActivityStatus.CANCELLED
-                            }
-                            timeChanged -> CampusActivityStatus.RESCHEDULED
-                            incoming.schoolStatus == CampusActivityStatus.COMPLETED -> CampusActivityStatus.COMPLETED
-                            else -> existingMatch.schoolStatus
+                        val update = SecondClassLogic.mergeSyncedActivity(existingMatch, incoming)
+                        if (update.timeAdded) detailEnriched++
+                        if (update.timeChanged) rescheduled++
+                        if (update.activity.schoolStatus == CampusActivityStatus.CANCELLED &&
+                            existingMatch.schoolStatus != CampusActivityStatus.CANCELLED
+                        ) {
+                            cancelled++
                         }
-
-                        // Preserve local user overrides (showInSchedule, reminderEnabled, remindEvaluate,
-                        // manual time/location when school doesn't provide them).
-                        val merged = existingMatch.copy(
-                            schoolEventId = existingMatch.schoolEventId ?: incoming.schoolEventId,
-                            title = incoming.title,
-                            category = incoming.category,
-                            subCategory = incoming.subCategory.ifBlank { existingMatch.subCategory },
-                            registeredAt = incoming.registeredAt.ifBlank { existingMatch.registeredAt },
-                            date = if (incomingHasTime) incoming.date else existingMatch.date,
-                            startTime = if (incomingHasTime) incoming.startTime else existingMatch.startTime,
-                            endTime = if (incomingHasTime) incoming.endTime else existingMatch.endTime,
-                            location = incoming.location.ifBlank { existingMatch.location },
-                            schoolStatus = nextStatus,
-                            showInSchedule = if (nextStatus == CampusActivityStatus.CANCELLED) false else existingMatch.showInSchedule,
-                            reminderEnabled = if (nextStatus == CampusActivityStatus.CANCELLED) false else existingMatch.reminderEnabled,
-                            remindEvaluate = if (nextStatus == CampusActivityStatus.CANCELLED) false else existingMatch.remindEvaluate,
-                            note = incoming.note.ifBlank { existingMatch.note }
-                        )
-                        activitiesToUpsert += merged
+                        activitiesToUpsert += update.activity
                     }
                 }
                 AppliedActivitiesMergeOutcome(
@@ -619,7 +587,7 @@ class ScheduleRepository(
 
     suspend fun deleteSecondClassRecord(id: String) {
         writeMutex.withLock {
-            dao.deleteSecondClassRecord(id)
+            dao.deleteSecondClassRecordAndUnlink(id)
         }
         onDataChanged()
     }
@@ -817,9 +785,10 @@ class ScheduleRepository(
                 balanceAfter = nextBal,
                 occurredAt = occurredAt
             )
-            dao.upsertCardRecord(record)
-            dao.upsertAppConfig(
-                BackupCodec.encodeAppConfig(
+            dao.commitCampusChanges(
+                cardRecords = listOf(record),
+                electricityReading = null,
+                config = BackupCodec.encodeAppConfig(
                     curSettings,
                     current.copy(cardBalance = nextBal, cardLastUpdated = occurredAt)
                 )
@@ -846,17 +815,21 @@ class ScheduleRepository(
             val (curSettings, current) = ensureConfigLocked()
             val safePrice = current.pricePerKwh.takeIf { it > 0.0 } ?: 0.60
             val nextBalance = round2((current.cardBalance - amountYuan).coerceAtLeast(0.0))
-            val roomLabel = current.dormRoomLabel.ifBlank { "默认宿舍" }
-            dao.upsertCardRecord(
-                CardRecordEntity(
-                    type = CardRecordType.ELECTRICITY,
-                    title = "${roomLabel}交电费",
-                    amount = amountYuan,
-                    balanceAfter = nextBalance,
-                    occurredAt = occurredAt
-                )
+            val session = settingsStore.readEcardSession()
+            val profileOwner = current.studentId.trim()
+            val roomOwner = session.roomStudentId.trim().ifBlank { session.studentId.trim() }
+            val boundRoomName = session.boundRoomName.trim().takeIf {
+                session.boundRoomJson.isNotBlank() && (profileOwner.isBlank() || roomOwner.isBlank() || roomOwner == profileOwner)
+            }.orEmpty()
+            val roomLabel = boundRoomName.ifBlank { current.dormRoomLabel.trim() }.ifBlank { "默认宿舍" }
+            val record = CardRecordEntity(
+                type = CardRecordType.ELECTRICITY,
+                title = "${roomLabel}交电费",
+                amount = amountYuan,
+                balanceAfter = nextBalance,
+                occurredAt = occurredAt
             )
-            val latest = dao.getElectricityReadingsOnce().firstOrNull()
+            val latest = dao.getElectricityReadingsOnce().firstOrNull { it.roomLabel.trim() == roomLabel }
             val addedKwh = amountYuan / safePrice
             val newYuan = round2((latest?.remainingYuan ?: 0.0) + amountYuan)
             val newKwh = round2((latest?.remainingKwh ?: 0.0) + addedKwh)
@@ -868,9 +841,10 @@ class ScheduleRepository(
                 recordedAt = occurredAt,
                 note = "补记已缴电费 +${String.format(Locale.US, "%.2f", amountYuan)}元"
             )
-            dao.upsertElectricityReading(reading)
-            dao.upsertAppConfig(
-                BackupCodec.encodeAppConfig(
+            dao.commitCampusChanges(
+                cardRecords = listOf(record),
+                electricityReading = reading,
+                config = BackupCodec.encodeAppConfig(
                     curSettings,
                     current.copy(cardBalance = nextBalance, cardLastUpdated = occurredAt)
                 )
@@ -1115,9 +1089,21 @@ class ScheduleRepository(
             }
             val cleanStudentId = studentId?.trim().orEmpty()
             val cleanRoom = electricityRoomLabel?.trim().orEmpty()
-            var (curSettings, current) = ensureConfigLocked()
+            val (curSettings, storedProfile) = ensureConfigLocked()
+            val profileOwner = storedProfile.studentId.trim()
+            // A delayed token can still be in DataStore if writing the new session failed after Room committed.
+            if (profileOwner.isNotBlank()) {
+                val sessionOwner = currentSession.studentId.trim().ifBlank { currentSession.roomStudentId.trim() }
+                val conflictingSession = sessionOwner.isNotBlank() && sessionOwner != profileOwner
+                val conflictingPayload = cleanStudentId.isNotBlank() && cleanStudentId != profileOwner
+                if ((conflictingSession && (expectedAccessToken != null || cleanStudentId.isBlank())) ||
+                    (conflictingPayload && expectedAccessToken != null)
+                ) {
+                    throw StaleEcardSessionException()
+                }
+            }
             if (expectedAccessToken == null) {
-                val existingOwner = current.studentId.trim().ifBlank { currentSession.studentId.trim() }
+                val existingOwner = profileOwner.ifBlank { currentSession.studentId.trim() }
                 if (!isPortalEcardOwnershipConfirmed(
                         existingOwner = existingOwner,
                         incomingStudentId = cleanStudentId,
@@ -1128,21 +1114,12 @@ class ScheduleRepository(
                     error("未能确认校园卡账号归属，请重新登录电子校园卡后再同步")
                 }
             }
-            val switchedFrom = if (cleanStudentId.isNotBlank()) {
-                switchAccountLocked(
-                    cleanId = cleanStudentId,
-                    clearRoomBinding = true,
-                    preloadedSession = currentSession
-                )
+            val accountSwitched = previousEcardOwner(storedProfile, currentSession, cleanStudentId) != null
+            val current = if (accountSwitched) {
+                CampusLogic.resetEcardProfile(storedProfile, cleanStudentId)
             } else {
-                null
+                storedProfile
             }
-            if (switchedFrom != null) {
-                val reloaded = ensureConfigLocked()
-                curSettings = reloaded.first
-                current = reloaded.second
-            }
-            val accountSwitched = switchedFrom != null
             val portalSuppliedFreshRoom = !sessionBoundRoomJson.isNullOrBlank()
             val roomWriteValid = isElectricityWriteValid(
                 currentSession = currentSession,
@@ -1150,19 +1127,27 @@ class ScheduleRepository(
                 expectedBoundRoomJson = expectedBoundRoomJson
             ) && (!accountSwitched || portalSuppliedFreshRoom)
 
+            val incomingRoomJson = sessionBoundRoomJson?.takeIf { roomWriteValid }
+            val incomingRoomName = cleanRoom.takeIf { roomWriteValid && it.isNotBlank() }
+            val sessionStudentId = cleanStudentId.ifBlank { null }
+            val resumeAutoSync = if (clearAutoSyncPause) false else null
             val shouldUpdateSession = sessionAuthToken != null ||
                 cleanStudentId.isNotBlank() ||
-                !sessionBoundRoomJson.isNullOrBlank() ||
+                !incomingRoomJson.isNullOrBlank() ||
                 clearAutoSyncPause
-            if (shouldUpdateSession) {
-                settingsStore.saveEcardSession(
+            val nextSession = if (shouldUpdateSession) {
+                SettingsStore.computeUpdatedEcardSession(
+                    current = currentSession,
                     accessToken = sessionAuthToken,
-                    boundRoomJson = sessionBoundRoomJson,
-                    boundRoomName = if (roomWriteValid) cleanRoom.ifBlank { null } else null,
+                    boundRoomJson = incomingRoomJson,
+                    boundRoomName = incomingRoomName,
                     preserveRoomBinding = !accountSwitched,
-                    studentId = cleanStudentId.ifBlank { null },
-                    autoSyncPaused = if (clearAutoSyncPause) false else null
+                    studentId = sessionStudentId,
+                    autoSyncPaused = resumeAutoSync,
+                    resetAccount = accountSwitched
                 )
+            } else {
+                currentSession
             }
             val existing = if (accountSwitched) emptyList() else dao.getCardRecordsOnce()
             val existingIds = existing.mapTo(mutableSetOf()) { it.id }
@@ -1178,9 +1163,6 @@ class ScheduleRepository(
                 existingKeys += key
                 uniqueNew += rec
             }
-            if (uniqueNew.isNotEmpty()) {
-                dao.upsertCardRecords(uniqueNew)
-            }
             val nextBalance = balanceYuan?.let { round2(it.coerceAtLeast(0.0)) }
             val rawSyncedKwh = electricityRemainingKwh?.let { round2(it.coerceAtLeast(0.0)) }
             val syncedKwh = if (roomWriteValid) rawSyncedKwh else null
@@ -1190,33 +1172,29 @@ class ScheduleRepository(
             } else {
                 sections
             }
-            var lowAlert = false
-            if (syncedKwh != null) {
-                val baseRoomLabel = if (accountSwitched) "" else current.dormRoomLabel
-                val targetRoom = effectiveCleanRoom.ifBlank { baseRoomLabel.ifBlank { "校园卡绑定宿舍" } }
-                val latestElec = if (accountSwitched) null else dao.getElectricityReadingsOnce().firstOrNull()
+            val lowAlert = syncedKwh != null && current.lowElectricityAlertEnabled && syncedKwh <= current.lowElectricityKwh
+            val reading = syncedKwh?.let { kwh ->
+                val targetRoom = effectiveCleanRoom.ifBlank { current.dormRoomLabel.ifBlank { "校园卡绑定宿舍" } }
+                val latestElec = if (accountSwitched) null else {
+                    dao.getElectricityReadingsOnce().firstOrNull { it.roomLabel == targetRoom }
+                }
                 val sameReadingRecent = latestElec != null &&
-                    latestElec.roomLabel == targetRoom &&
-                    kotlin.math.abs(latestElec.remainingKwh - syncedKwh) < 0.01 &&
+                    kotlin.math.abs(latestElec.remainingKwh - kwh) < 0.01 &&
                     latestElec.recordedAt.take(15) == syncedAt.take(15)
-                if (!sameReadingRecent) {
+                if (sameReadingRecent) {
+                    null
+                } else {
                     val price = current.pricePerKwh.takeIf { it > 0.0 } ?: 0.60
-                    dao.upsertElectricityReading(
-                        ElectricityReadingEntity(
-                            roomLabel = targetRoom,
-                            remainingKwh = syncedKwh,
-                            remainingYuan = round2(syncedKwh * price),
-                            recordedAt = syncedAt,
-                            note = "电子校园卡同步"
-                        )
+                    ElectricityReadingEntity(
+                        roomLabel = targetRoom,
+                        remainingKwh = kwh,
+                        remainingYuan = round2(kwh * price),
+                        recordedAt = syncedAt,
+                        note = "电子校园卡同步"
                     )
                 }
-                lowAlert = current.lowElectricityAlertEnabled && syncedKwh <= current.lowElectricityKwh
             }
-            val boundRoomPresent = hasBoundRoomParams ?: (
-                !sessionBoundRoomJson.isNullOrBlank() ||
-                    settingsStore.readEcardSession().boundRoomJson.isNotBlank()
-                )
+            val boundRoomPresent = hasBoundRoomParams ?: nextSession.boundRoomJson.isNotBlank()
             val merged = CampusLogic.mergeEcardSyncProfile(
                 current = current,
                 cleanStudentId = cleanStudentId,
@@ -1228,8 +1206,23 @@ class ScheduleRepository(
                 sections = effectiveSections,
                 hasBoundRoomParams = boundRoomPresent
             )
-            if (merged.profile != current) {
-                dao.upsertAppConfig(BackupCodec.encodeAppConfig(curSettings, merged.profile))
+            dao.commitCampusChanges(
+                cardRecords = uniqueNew,
+                electricityReading = reading,
+                config = if (merged.profile != storedProfile) BackupCodec.encodeAppConfig(curSettings, merged.profile) else null,
+                clearPreviousAccount = accountSwitched
+            )
+            if (shouldUpdateSession) withContext(NonCancellable) {
+                if (accountSwitched) EcardPaymentCodeClient.clearCachedToken()
+                settingsStore.saveEcardSession(
+                    accessToken = sessionAuthToken,
+                    boundRoomJson = incomingRoomJson,
+                    boundRoomName = incomingRoomName,
+                    preserveRoomBinding = !accountSwitched,
+                    studentId = sessionStudentId,
+                    autoSyncPaused = resumeAutoSync,
+                    resetAccount = accountSwitched
+                )
             }
             EcardSyncOutcome(
                 updatedBalance = nextBalance,
@@ -1252,6 +1245,17 @@ class ScheduleRepository(
         }
     }
 
+    private fun previousEcardOwner(
+        profile: CampusProfile,
+        session: EcardSessionCache,
+        cleanId: String
+    ): String? {
+        if (cleanId.isBlank()) return null
+        val sessionId = session.studentId.trim()
+        val previous = profile.studentId.trim().ifBlank { sessionId }.ifBlank { session.roomStudentId.trim() }
+        return previous.takeIf { it.isNotBlank() && (it != cleanId || (sessionId.isNotBlank() && sessionId != cleanId)) }
+    }
+
     private suspend fun switchAccountLocked(
         cleanId: String,
         clearRoomBinding: Boolean = true,
@@ -1259,27 +1263,13 @@ class ScheduleRepository(
     ): String? {
         if (cleanId.isBlank()) return null
         val (curSettings, current) = ensureConfigLocked()
-        val prevProfileId = current.studentId.trim()
         val loadedSession = preloadedSession ?: settingsStore.readEcardSession()
-        val prevSessionId = loadedSession.studentId.trim()
-        val prev = prevProfileId.ifBlank { prevSessionId }.ifBlank { loadedSession.roomStudentId.trim() }
-        if (prev.isBlank() || (prev == cleanId && (prevSessionId.isBlank() || prevSessionId == cleanId))) {
-            return null
-        }
-        dao.switchEcardAccountAndConfig(
-            BackupCodec.encodeAppConfig(
-                curSettings,
-                current.copy(
-                    studentId = cleanId,
-                    cardNumber = "",
-                    cardBalance = 0.0,
-                    cardLastUpdated = "",
-                    billsLastUpdated = "",
-                    electricityLastUpdated = "",
-                    lastSyncIncompleteHint = "",
-                    dormRoomLabel = ""
-                )
-            )
+        val prev = previousEcardOwner(current, loadedSession, cleanId) ?: return null
+        dao.commitCampusChanges(
+            cardRecords = emptyList(),
+            electricityReading = null,
+            config = BackupCodec.encodeAppConfig(curSettings, CampusLogic.resetEcardProfile(current, cleanId)),
+            clearPreviousAccount = true
         )
         settingsStore.clearEcardSession(clearRoomBinding = clearRoomBinding)
         EcardPaymentCodeClient.clearCachedToken()
@@ -1405,33 +1395,12 @@ class ScheduleRepository(
     suspend fun upsertOnlineCourses(candidates: List<CourseEntity>): Int {
         if (candidates.isEmpty()) return 0
         val count = writeMutex.withLock {
-            val existingCourses = dao.getCoursesOnce()
-            val matches = SitPortalParser.matchPortalCourses(candidates, existingCourses.filter { it.kind == CourseKind.ONLINE })
-            var changed = 0
-            val toSave = mutableListOf<CourseEntity>()
-            for (item in candidates) {
-                val cleanName = item.name.trim()
-                if (cleanName.isBlank()) continue
-                val prev = matches[item.id]
-                toSave += if (prev != null) {
-                    prev.copy(
-                        teacher = item.teacher.ifBlank { prev.teacher },
-                        platform = item.platform.ifBlank { prev.platform },
-                        startWeek = item.startWeek,
-                        endWeek = item.endWeek,
-                        note = item.note.ifBlank { prev.note },
-                        portalSectionId = item.portalSectionId ?: prev.portalSectionId
-                    )
-                } else {
-                    item
-                }
-                changed++
-            }
+            val toSave = SitPortalParser.mergeOnlineCourseCandidates(candidates, dao.getCoursesOnce())
             if (toSave.isNotEmpty()) {
                 dao.upsertCourses(toSave)
                 settingsStore.markSeeded()
             }
-            changed
+            toSave.size
         }
         onDataChanged()
         return count
@@ -1557,6 +1526,29 @@ class ScheduleRepository(
         }
         onDataChanged()
         return archiveEntity
+    }
+
+    suspend fun appendPortalSchedule(parsed: ParsedPortalSchedule, includeOnline: Boolean): Int {
+        val count = writeMutex.withLock {
+            val (settings, profile) = ensureConfigLocked()
+            val append = SitPortalParser.mergePortalScheduleForAppend(
+                parsed, dao.getCoursesOnce(), dao.getSessionsOnce(), includeOnline
+            )
+            require(append.itemCount > 0) { "教务课表中的时段与现有课表全部相同" }
+            val updatedConfig = if (parsed.requiredTotalWeeks > settings.totalWeeks) {
+                BackupCodec.encodeAppConfig(
+                    settings.copy(totalWeeks = parsed.requiredTotalWeeks.coerceAtMost(30)),
+                    profile
+                )
+            } else {
+                null
+            }
+            dao.appendPortalSchedule(append.courses, append.sessions, updatedConfig)
+            settingsStore.markSeeded()
+            append.itemCount
+        }
+        onDataChanged()
+        return count
     }
 
     suspend fun replacePortalSchedule(

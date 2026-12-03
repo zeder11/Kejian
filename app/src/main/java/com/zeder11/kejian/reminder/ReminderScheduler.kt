@@ -779,7 +779,7 @@ object ReminderScheduler {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(!ongoingChannel)
             .setOngoing(ongoingChannel)
-            .setOnlyAlertOnce(channelId == ONGOING_CHANNEL_ID)
+            .setOnlyAlertOnce(notificationId == ONGOING_CLASS_NOTIFICATION_ID || channelId == ONGOING_CHANNEL_ID)
             .setContentIntent(contentIntent)
 
         if (promotedLive) {

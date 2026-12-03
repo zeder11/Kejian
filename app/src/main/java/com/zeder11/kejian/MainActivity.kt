@@ -21,13 +21,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pendingShortcutUrl = resolveShortcutUrl(intent)
+        if (savedInstanceState == null) pendingShortcutUrl = resolveShortcutUrl(intent)
         setContent {
             KeJianTheme {
                 AppRoot(
                     viewModel = viewModel,
                     initialShortcutUrl = pendingShortcutUrl,
-                    onConsumeShortcutUrl = { pendingShortcutUrl = null }
+                    onConsumeShortcutUrl = {
+                        pendingShortcutUrl = null
+                        setIntent(Intent(this, MainActivity::class.java))
+                    }
                 )
             }
         }
@@ -41,6 +44,7 @@ class MainActivity : ComponentActivity() {
 
     private fun resolveShortcutUrl(intent: Intent?): String? {
         if (intent?.action != Intent.ACTION_VIEW) return null
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return null
         return when (intent.data?.toString()) {
             "kejian://shortcut/qrcode" -> SitPortalUrls.ECARD_QRCODE
             "kejian://shortcut/elec" -> SitPortalUrls.ECARD_ELEC

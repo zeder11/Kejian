@@ -15,6 +15,7 @@ import com.zeder11.kejian.MainActivity
 import com.zeder11.kejian.R
 import com.zeder11.kejian.data.AppearanceSettings
 import com.zeder11.kejian.reminder.ReminderScheduler
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -114,8 +115,18 @@ internal object WidgetAppearanceHelper {
         val pending = provider.goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                block()
-                ReminderScheduler.syncWidgetBoundary(context)
+                try {
+                    block()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
+                try {
+                    ReminderScheduler.syncWidgetBoundary(context)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                }
             } finally {
                 pending.finish()
             }

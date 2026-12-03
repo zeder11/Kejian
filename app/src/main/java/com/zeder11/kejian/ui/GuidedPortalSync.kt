@@ -129,7 +129,7 @@ enum class GuidedPortalTask(
         JWXT_SCHEDULE -> SitJsScripts.fetchScheduleAsync
         JWXT_GRADES -> SitJsScripts.fetchGradesAsync
         JWXT_ALL -> SitJsScripts.fetchJwxtAllAsync
-        ECARD_SYNC -> SitJsScripts.fetchEcardDataAsync(silent = false, reportError = true)
+        ECARD_SYNC -> SitJsScripts.fetchEcardDataAsync()
     }
 }
 

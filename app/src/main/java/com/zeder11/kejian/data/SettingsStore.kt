@@ -220,7 +220,8 @@ class SettingsStore(private val context: Context) {
         boundRoomName: String? = null,
         preserveRoomBinding: Boolean = false,
         studentId: String? = null,
-        autoSyncPaused: Boolean? = null
+        autoSyncPaused: Boolean? = null,
+        resetAccount: Boolean = false
     ) {
         EcardSessionStore.get(context).edit { p ->
             val current = EcardSessionCache(
@@ -240,7 +241,8 @@ class SettingsStore(private val context: Context) {
                 boundRoomName = boundRoomName,
                 preserveRoomBinding = preserveRoomBinding,
                 studentId = studentId,
-                autoSyncPaused = autoSyncPaused
+                autoSyncPaused = autoSyncPaused,
+                resetAccount = resetAccount
             )
             if (updated.accessToken.isBlank()) p.remove(ecardToken) else p[ecardToken] = updated.accessToken
             if (updated.studentId.isBlank()) p.remove(ecardStudentId) else p[ecardStudentId] = updated.studentId
@@ -381,13 +383,24 @@ class SettingsStore(private val context: Context) {
             boundRoomName: String? = null,
             preserveRoomBinding: Boolean = false,
             studentId: String? = null,
-            autoSyncPaused: Boolean? = null
+            autoSyncPaused: Boolean? = null,
+            resetAccount: Boolean = false
         ): EcardSessionCache {
+            val previous = if (resetAccount) {
+                val hadRoom = current.boundRoomJson.isNotBlank() || current.roomStudentId.isNotBlank()
+                EcardSessionCache(
+                    sessionEpoch = current.sessionEpoch + 1L,
+                    roomEpoch = current.roomEpoch + if (hadRoom) 1L else 0L,
+                    autoSyncPaused = current.autoSyncPaused
+                )
+            } else {
+                current
+            }
             val cleanToken = accessToken?.trim()?.takeIf { it.isNotBlank() }
             val cleanId = studentId?.trim()?.takeIf { it.isNotBlank() }
-            val prevToken = current.accessToken.trim()
-            val prevId = current.studentId.trim()
-            val prevRoomOwner = current.roomStudentId.trim().ifBlank { prevId }
+            val prevToken = previous.accessToken.trim()
+            val prevId = previous.studentId.trim()
+            val prevRoomOwner = previous.roomStudentId.trim().ifBlank { prevId }
             val replacingWithDifferentToken = cleanToken != null && prevToken != cleanToken
             val ownerChanged = cleanId != null && prevId.isNotBlank() && prevId != cleanId
             val roomOwnerChanged = cleanId != null && prevRoomOwner.isNotBlank() && prevRoomOwner != cleanId
@@ -395,34 +408,34 @@ class SettingsStore(private val context: Context) {
             val dropRoom = ownerChanged ||
                 roomOwnerChanged ||
                 (replacingWithDifferentToken && (!preserveRoomBinding || !confirmedSameRoomOwner))
-            var nextRoomJson = if (dropRoom) "" else current.boundRoomJson
-            var nextRoomName = if (dropRoom) "" else current.boundRoomName
-            val nextToken = cleanToken ?: current.accessToken
+            var nextRoomJson = if (dropRoom) "" else previous.boundRoomJson
+            var nextRoomName = if (dropRoom) "" else previous.boundRoomName
+            val nextToken = cleanToken ?: previous.accessToken
             val nextId = when {
                 cleanId != null && (cleanToken != null || prevToken.isNotBlank()) -> cleanId
                 replacingWithDifferentToken -> ""
-                else -> current.studentId
+                else -> previous.studentId
             }
             boundRoomJson?.trim()?.takeIf { it.isNotBlank() }?.let { nextRoomJson = it }
             boundRoomName?.trim()?.takeIf { it.isNotBlank() }?.let { nextRoomName = it }
             val nextRoomStudentId = if (nextRoomJson.isBlank()) {
                 ""
             } else {
-                cleanId ?: nextId.ifBlank { if (dropRoom) "" else current.roomStudentId.trim() }
+                cleanId ?: nextId.ifBlank { if (dropRoom) "" else previous.roomStudentId.trim() }
             }
             val nextEpoch = if (replacingWithDifferentToken || ownerChanged) {
-                current.sessionEpoch + 1L
+                previous.sessionEpoch + 1L
             } else {
-                current.sessionEpoch
+                previous.sessionEpoch
             }
-            val roomBindingChanged = nextRoomJson != current.boundRoomJson ||
-                (dropRoom && (current.boundRoomJson.isNotBlank() || current.roomStudentId.isNotBlank()))
+            val roomBindingChanged = nextRoomJson != previous.boundRoomJson ||
+                (dropRoom && (previous.boundRoomJson.isNotBlank() || previous.roomStudentId.isNotBlank()))
             val nextRoomEpoch = if (roomBindingChanged) {
-                current.roomEpoch + 1L
+                previous.roomEpoch + 1L
             } else {
-                current.roomEpoch
+                previous.roomEpoch
             }
-            val nextAutoSyncPaused = autoSyncPaused ?: current.autoSyncPaused
+            val nextAutoSyncPaused = autoSyncPaused ?: previous.autoSyncPaused
             return EcardSessionCache(
                 accessToken = nextToken,
                 boundRoomJson = nextRoomJson,

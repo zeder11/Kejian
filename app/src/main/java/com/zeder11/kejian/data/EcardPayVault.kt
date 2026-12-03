@@ -1,17 +1,15 @@
 package com.zeder11.kejian.data
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.AtomicFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.security.KeyStore
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
@@ -43,7 +41,13 @@ internal class EcardPayVault(
     private val file = AtomicFile(path)
 
     suspend fun isConfigured(): Boolean = withContext(Dispatchers.IO) {
-        synchronized(lock) { path.exists() }
+        synchronized(lock) {
+            try {
+                file.openRead().use { true }
+            } catch (_: FileNotFoundException) {
+                false
+            }
+        }
     }
 
     suspend fun save(custname: String, stuempno: String, password: String) = withContext(Dispatchers.IO) {
@@ -51,22 +55,7 @@ internal class EcardPayVault(
         require(stuempno.isNotBlank() && stuempno.length <= 64)
         require(password.isNotBlank() && password.length <= 64)
         synchronized(lock) {
-            val store = keyStore()
-            val key = (store.getKey(keyAlias, null) as? SecretKey) ?: KeyGenerator
-                .getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-                .apply {
-                    init(
-                        KeyGenParameterSpec.Builder(
-                            keyAlias,
-                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                        )
-                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                            .setKeySize(256)
-                            .build()
-                    )
-                }.generateKey()
-            val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
+            val cipher = newVaultEncryptionCipher(keyStore(), keyAlias, TRANSFORMATION)
             val plain = JSONArray()
                 .put(custname.trim())
                 .put(stuempno.trim())
@@ -89,10 +78,13 @@ internal class EcardPayVault(
 
     suspend fun read(): EcardPayCredentials? = withContext(Dispatchers.IO) {
         synchronized(lock) {
-            if (!path.exists()) return@synchronized null
-            val key = keyStore().getKey(keyAlias, null) as? SecretKey ?: throw IOException("Missing local key")
-            val bytes = file.readFully()
+            val bytes = try {
+                file.readFully()
+            } catch (_: FileNotFoundException) {
+                return@synchronized null
+            }
             if (bytes.size <= IV_SIZE + 16 || bytes.size > 8192) throw IOException("Invalid local credentials")
+            val key = keyStore().getKey(keyAlias, null) as? SecretKey ?: throw IOException("Missing local key")
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, IV_SIZE))
             val decoded = cipher.doFinal(bytes, IV_SIZE, bytes.size - IV_SIZE)

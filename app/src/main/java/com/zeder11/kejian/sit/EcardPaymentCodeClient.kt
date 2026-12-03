@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import com.zeder11.kejian.BuildConfig
+import com.zeder11.kejian.data.readUtf8Limited
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -217,8 +218,11 @@ internal object EcardPaymentCodeClient {
             }
             conn.outputStream.use { out -> out.write(bodyJson.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
-            if (code !in 200..299) throw HttpStatusFailure(code)
-            return conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            if (code !in 200..299) {
+                runCatching { conn.errorStream?.close() }
+                throw HttpStatusFailure(code)
+            }
+            return conn.inputStream.use { it.readUtf8Limited(512 * 1024) }
         } finally {
             conn.disconnect()
         }

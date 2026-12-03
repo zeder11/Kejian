@@ -66,8 +66,11 @@ import com.zeder11.kejian.data.EcardPayCredentials
 import com.zeder11.kejian.data.EcardPayVault
 import com.zeder11.kejian.sit.EcardPaymentCodeClient
 import com.zeder11.kejian.sit.PayCodeOutcome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -108,6 +111,7 @@ fun PaymentCodeDialog(
 
     var creds by remember { mutableStateOf<EcardPayCredentials?>(null) }
     var setupMode by remember(startInSetup) { mutableStateOf(startInSetup) }
+    var busy by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(true) }
     var code by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -164,32 +168,41 @@ fun PaymentCodeDialog(
     }
 
     // 首次：读凭据
-    LaunchedEffect(Unit) {
+    LaunchedEffect(vault) {
         val stored = runCatching { vault.read() }.getOrNull()
+        currentCoroutineContext().ensureActive()
         if (stored == null || !stored.isUsable) {
             setupMode = true
             loading = false
         } else {
             creds = stored
         }
+        busy = false
     }
 
     // 换票 + 取码（优先复用 2 小时内票据）；取新码时先隐藏旧码避免误刷失效码
-    LaunchedEffect(refreshKey, creds) {
+    LaunchedEffect(refreshKey, creds, setupMode) {
+        if (setupMode) return@LaunchedEffect
         val current = creds ?: return@LaunchedEffect
         loading = true
         code = null
         codeIssuedElapsedMs = 0L
         error = null
         val sessionEpochAtStart = runCatching { readSessionEpoch() }.getOrNull()
-        when (
-            val result = EcardPaymentCodeClient.fetchQrCodeWithAutoRefresh(
-                custname = current.custname,
-                stuempno = current.stuempno,
-                password = current.password,
-                onTokenRefreshed = { token -> onTokenRefreshed(current.stuempno, token, sessionEpochAtStart) }
-            )
-        ) {
+        currentCoroutineContext().ensureActive()
+        if (setupMode || creds !== current) return@LaunchedEffect
+        val result = EcardPaymentCodeClient.fetchQrCodeWithAutoRefresh(
+            custname = current.custname,
+            stuempno = current.stuempno,
+            password = current.password,
+            onTokenRefreshed = { token ->
+                if (!setupMode && creds === current) {
+                    onTokenRefreshed(current.stuempno, token, sessionEpochAtStart)
+                }
+            }
+        )
+        if (setupMode || creds !== current) return@LaunchedEffect
+        when (result) {
             is PayCodeOutcome.Ok -> {
                 codeIssuedElapsedMs = SystemClock.elapsedRealtime()
                 hasLoadedOnce = true
@@ -209,10 +222,10 @@ fun PaymentCodeDialog(
     }
 
     // 基于真实单调时钟的倒计时：仅在前台可见时轮询，切后台/锁屏自动挂起，回到前台立刻校验并刷新过期码
-    LaunchedEffect(lifecycle, qrNonce, code) {
-        if (code == null || qrNonce == 0 || codeIssuedElapsedMs <= 0L) return@LaunchedEffect
+    LaunchedEffect(lifecycle, qrNonce, code, setupMode) {
+        if (setupMode || code == null || qrNonce == 0 || codeIssuedElapsedMs <= 0L) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
+            while (!setupMode) {
                 val remaining = computeQrSecondsLeft(codeIssuedElapsedMs, SystemClock.elapsedRealtime(), QR_TTL_SECONDS)
                 if (remaining <= 0) {
                     code = null
@@ -226,8 +239,9 @@ fun PaymentCodeDialog(
         }
     }
 
-    val qrState by produceState<Pair<String, Bitmap>?>(initialValue = null, key1 = code) {
+    val qrState by produceState<Pair<String, Bitmap>?>(initialValue = null, key1 = code, key2 = setupMode) {
         value = null
+        if (setupMode) return@produceState
         val currentCode = code
         if (!currentCode.isNullOrBlank()) {
             val rendered = withContext(Dispatchers.Default) {
@@ -240,49 +254,56 @@ fun PaymentCodeDialog(
     }
 
     if (setupMode) {
+        fun updateCredentials(failureAction: String, action: suspend () -> Unit) {
+            if (busy) return
+            busy = true
+            scope.launch {
+                try {
+                    action()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    message("$failureAction：${failure.message ?: "未知错误"}")
+                } finally {
+                    busy = false
+                }
+            }
+        }
+
         SetupContent(
             initialCreds = creds,
             defaultStudentId = defaultStudentId,
-            onDismiss = onDismiss,
+            busy = busy,
+            onDismiss = { if (!busy) onDismiss() },
             onClear = if (creds != null) {
                 {
-                    scope.launch {
-                        runCatching {
-                            vault.clear()
-                            EcardPaymentCodeClient.clearCachedToken()
-                        }.onSuccess {
-                            creds = null
-                            code = null
-                            codeIssuedElapsedMs = 0L
-                            hasLoadedOnce = false
-                            onCredentialsCleared()
-                            onDismiss()
-                            message("已删除本机付款码凭据并退出校园卡会话")
-                        }.onFailure {
-                            message("删除失败：${it.message ?: "未知错误"}")
-                        }
+                    updateCredentials("删除失败") {
+                        vault.clear()
+                        EcardPaymentCodeClient.clearCachedToken()
+                        creds = null
+                        code = null
+                        codeIssuedElapsedMs = 0L
+                        hasLoadedOnce = false
+                        onCredentialsCleared()
+                        onDismiss()
+                        message("已删除本机付款码凭据并退出校园卡会话")
                     }
                 }
             } else {
                 null
             },
             onSaved = { saved ->
-                scope.launch {
-                    runCatching {
-                        EcardPaymentCodeClient.clearCachedToken()
-                        vault.save(saved.custname, saved.stuempno, saved.password)
-                    }
-                        .onSuccess {
-                            creds = saved
-                            setupMode = false
-                            code = null
-                            codeIssuedElapsedMs = 0L
-                            error = null
-                            needRebind = false
-                            refreshKey++
-                            message("付款码凭据已保存到本机")
-                        }
-                        .onFailure { message("保存失败：${it.message ?: "未知错误"}") }
+                updateCredentials("保存失败") {
+                    EcardPaymentCodeClient.clearCachedToken()
+                    vault.save(saved.custname, saved.stuempno, saved.password)
+                    creds = saved
+                    setupMode = false
+                    code = null
+                    codeIssuedElapsedMs = 0L
+                    error = null
+                    needRebind = false
+                    refreshKey++
+                    message("付款码凭据已保存到本机")
                 }
             }
         )
@@ -422,6 +443,7 @@ fun PaymentCodeDialog(
 private fun SetupContent(
     initialCreds: EcardPayCredentials?,
     defaultStudentId: String,
+    busy: Boolean,
     onDismiss: () -> Unit,
     onClear: (() -> Unit)?,
     onSaved: (EcardPayCredentials) -> Unit
@@ -487,17 +509,17 @@ private fun SetupContent(
         confirmButton = {
             Button(
                 onClick = { onSaved(EcardPayCredentials(custname.trim(), stuempno.trim(), password.trim())) },
-                enabled = canSave
+                enabled = canSave && !busy
             ) { Text("保存并出码") }
         },
         dismissButton = {
             Row {
                 if (initialCreds != null && onClear != null) {
-                    TextButton(onClick = onClear) {
+                    TextButton(onClick = onClear, enabled = !busy) {
                         Text("清除已存凭据", color = MaterialTheme.colorScheme.error)
                     }
                 }
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(onClick = onDismiss, enabled = !busy) { Text("取消") }
             }
         }
     )

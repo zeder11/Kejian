@@ -227,24 +227,33 @@ fun SitPortalDialog(
 
     LaunchedEffect(loginVault) { loginConfigured = loginVault.isConfigured() }
 
-    LaunchedEffect(activeRequest, recoveryMode, activeGuidedTask) {
+    LaunchedEffect(activeRequest, activeGuidedTask) {
         val request = activeRequest ?: return@LaunchedEffect
-        if (recoveryMode && request.kind == "ecard_auto") {
-            delay(30_000)
-            if (activeRequest == request) {
-                activeRequest = null
-                recoveryResult = "同步超时。可在校园卡页面点「同步余额与流水」重试。"
-            }
-        } else if (activeGuidedTask != null && request.kind == activeGuidedTask.syncKind && request.guidedAttemptId != null) {
-            delay(activeGuidedTask.timeoutMs)
-            if (activeRequest == request && !guidedDisposed) {
-                activeRequest = null
+        val guidedRequestTask = activeGuidedTask?.takeIf {
+            request.kind == it.syncKind && request.guidedAttemptId != null
+        }
+        val timeout = guidedRequestTask?.timeoutMs ?: when (request.kind) {
+            "second_class_all" -> GuidedPortalTask.SECOND_CLASS_ALL.timeoutMs
+            "jwxt_all" -> GuidedPortalTask.JWXT_ALL.timeoutMs
+            "ecard" -> GuidedPortalTask.ECARD_SYNC.timeoutMs
+            else -> 30_000L
+        }
+        delay(timeout)
+        if (activeRequest != request) return@LaunchedEffect
+        activeRequest = null
+        if (guidedRequestTask != null && request.guidedAttemptId != null) {
+            if (!guidedDisposed) {
                 guidedState = GuidedPortalSyncReducer.onSyncFailed(
                     guidedState,
                     request.guidedAttemptId,
-                    "同步超时，可点击「重试」或切到「查看网页」确认${activeGuidedTask.systemName}状态。"
+                    "同步超时，可点击「重试」或切到「查看网页」确认${guidedRequestTask.systemName}状态。"
                 )
             }
+        } else {
+            if (recoveryMode && (request.kind == "ecard" || request.kind == "ecard_auto")) {
+                recoveryResult = "同步超时。可在校园卡页面点「同步余额与流水」重试。"
+            }
+            if (request.kind != "ecard_auto") latestMessage("同步超时，请重试。")
         }
     }
 
@@ -387,6 +396,10 @@ fun SitPortalDialog(
         }
         if (kind == "ecard" || kind == "ecard_auto") {
             val capturedUrl = view.url
+            if (kind == "ecard") {
+                pendingAutoSync?.let(view::removeCallbacks)
+                pendingAutoSync = null
+            }
             fun abortGuidedSyncIfStuck() {
                 if (guidedAttemptId != null && !guidedDisposed &&
                     guidedState.attemptId == guidedAttemptId &&
@@ -402,7 +415,8 @@ fun SitPortalDialog(
                 }
                 if (guidedDisposed) return@launch
                 if (guidedAttemptId != null && guidedState.attemptId != guidedAttemptId) return@launch
-                if (activeRequest != null) {
+                val inFlightKind = activeRequest?.kind
+                if (inFlightKind != null && !(kind == "ecard" && inFlightKind == "ecard_auto")) {
                     abortGuidedSyncIfStuck()
                     return@launch
                 }
@@ -450,8 +464,8 @@ fun SitPortalDialog(
         val delayMs = if (paymentCodeOnly && recoveryMode) 600L else 1500L
         val runnable = Runnable {
             pendingAutoSync = null
-            if (view.url == url && activeRequest == null) {
-                startSync(view, "ecard_auto", SitJsScripts.fetchEcardDataAsync(silent = true, reportError = recoveryMode))
+            if (!guidedDisposed && webViewHolder.value === view && view.url == url && activeRequest == null) {
+                startSync(view, "ecard_auto", SitJsScripts.fetchEcardDataAsync(silent = true))
             }
         }
         pendingAutoSync = runnable
@@ -1474,7 +1488,7 @@ fun SitPortalDialog(
                                                 "提取校园卡失败：${errorMsg.removePrefix("ECARD_AUTH_EXPIRED:")}"
                                             )
                                         } else {
-                                            if (!stillSameEpoch) return@launch
+                                            if (!stillSameEpoch || (kind == "ecard_auto" && !recoveryMode)) return@launch
                                             if (recoveryMode) {
                                                 recoveryResult = "未能更新校园卡，请确认已登录后重试。"
                                             }
@@ -1545,13 +1559,21 @@ fun SitPortalDialog(
                             webViewClient = object : WebViewClient() {
                                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                     val scheme = request.url.scheme.orEmpty().lowercase()
-                                    if (scheme != "http" && scheme != "https") {
-                                        runCatching {
-                                            ctx.startActivity(Intent(Intent.ACTION_VIEW, request.url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                        }
-                                        return true
+                                    if (scheme == "http" || scheme == "https" || request.url.toString() == "about:blank") {
+                                        return false
                                     }
-                                    return false
+                                    if (request.isForMainFrame && request.hasGesture() &&
+                                        scheme in setOf("alipays", "weixin", "tel", "mailto")
+                                    ) {
+                                        runCatching {
+                                            ctx.startActivity(
+                                                Intent(Intent.ACTION_VIEW, request.url)
+                                                    .addCategory(Intent.CATEGORY_BROWSABLE)
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    }
+                                    return true
                                 }
 
                                 override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
@@ -1567,7 +1589,10 @@ fun SitPortalDialog(
                                         )
                                         return
                                     }
-                                    if (recoveryMode && activeRequest?.kind == "ecard_auto") recoveryResult = null
+                                    val inFlightKind = activeRequest?.kind
+                                    if (recoveryMode && (inFlightKind == "ecard" || inFlightKind == "ecard_auto")) {
+                                        recoveryResult = null
+                                    }
                                     cancelGuidedInFlight(view)
                                     pendingAutoSync?.let { view.removeCallbacks(it) }
                                     pendingAutoSync = null

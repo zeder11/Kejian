@@ -1,5 +1,6 @@
 package com.zeder11.kejian.data
 
+import com.zeder11.kejian.sit.EcardPaymentCodeClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -27,6 +28,10 @@ internal sealed interface UpdateCheckOutcome {
 internal object AppUpdateChecker {
     const val GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/zeder11/Kejian/releases/latest"
     const val GITHUB_RELEASES_PAGE = "https://github.com/zeder11/Kejian/releases"
+    private const val MAX_RESPONSE_BYTES = 512 * 1024
+
+    internal fun isEnabledForBuild(hasEcardKey: Boolean = EcardPaymentCodeClient.hasKey()): Boolean =
+        !hasEcardKey
 
     private val json = Json { ignoreUnknownKeys = true }
     private val versionPattern = Regex("""([0-9]+(?:\.[0-9]+)*)(?:-([a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*))?""")
@@ -53,6 +58,7 @@ internal object AppUpdateChecker {
     private data class Version(val segments: List<Int>, val suffix: String)
 
     suspend fun fetchLatestRelease(currentVersion: String): UpdateCheckOutcome = withContext(Dispatchers.IO) {
+        if (!isEnabledForBuild()) return@withContext UpdateCheckOutcome.UpToDate
         var connection: HttpURLConnection? = null
         try {
             val request = URI(GITHUB_LATEST_RELEASE_API).toURL().openConnection() as HttpURLConnection
@@ -63,9 +69,11 @@ internal object AppUpdateChecker {
             request.readTimeout = 6_000
             request.setRequestProperty("Accept", "application/vnd.github+json")
             request.setRequestProperty("User-Agent", "KeJian-Android")
-            when (request.responseCode) {
-                in 200..299 -> request.inputStream.bufferedReader(Charsets.UTF_8).use {
-                    parseLatestReleaseJson(it.readText(), currentVersion)
+            val status = request.responseCode
+            if (status !in 200..299) runCatching { request.errorStream?.close() }
+            when (status) {
+                in 200..299 -> request.inputStream.use {
+                    parseLatestReleaseJson(it.readUtf8Limited(MAX_RESPONSE_BYTES), currentVersion)
                 }
                 403, 429 -> UpdateCheckOutcome.Error("GitHub 限制了本次访问，请稍后再试，或前往 GitHub Releases 查看。")
                 404 -> UpdateCheckOutcome.Error("GitHub 暂无可检查的正式发布，可前往 GitHub Releases 查看。")

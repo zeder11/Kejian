@@ -118,7 +118,7 @@ private data class WeekPageModel(
 fun WeekScreen(
     state: UiState,
     onWeek: (Int) -> Unit,
-    onCourseOccurrence: (CourseEntity, SessionEntity, LocalDate) -> Unit,
+    onCourseOccurrence: (CourseEntity, SessionEntity?, LocalDate?) -> Unit,
     onEmptySlot: (weekday: Int, startPeriod: Int, endPeriod: Int) -> Unit,
     onManageOverrides: (LocalDate?) -> Unit,
     onEditExam: (ExamEntity?) -> Unit,
@@ -752,7 +752,7 @@ fun WeekScreen(
                                                                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
                                                                 shape = RoundedCornerShape(9.dp)
                                                             )
-                                                            .clickable { onCourseOccurrence(item.course, s, date) }
+                                                            .clickable { onCourseOccurrence(item.course, null, null) }
                                                             .padding(horizontal = 4.dp, vertical = 4.dp),
                                                         verticalArrangement = Arrangement.Center,
                                                         horizontalAlignment = Alignment.CenterHorizontally

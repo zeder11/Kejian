@@ -1,5 +1,6 @@
 package com.zeder11.kejian.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -57,7 +58,9 @@ data class CourseEntity(
     val completedTasks: Int = 0,
     val totalTasks: Int = 0,
     val lastCheckedWeek: Int = 0,
-    val portalSectionId: String? = null
+    val portalSectionId: String? = null,
+    @ColumnInfo(defaultValue = "''") val courseCode: String = "",
+    @ColumnInfo(defaultValue = "''") val teachingClass: String = ""
 )
 
 @Entity(

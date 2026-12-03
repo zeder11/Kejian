@@ -44,6 +44,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.zeder11.kejian.data.AppUpdateChecker
 import com.zeder11.kejian.data.BackgroundImageStorage
 import com.zeder11.kejian.data.BackgroundScope
 import com.zeder11.kejian.data.CampusActivityEntity
@@ -78,7 +79,7 @@ fun AppRoot(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val state by viewModel.state.collectAsState()
-    val availableUpdate by viewModel.availableUpdate.collectAsState()
+    val updatesEnabled = AppUpdateChecker.isEnabledForBuild()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -111,9 +112,11 @@ fun AppRoot(
     var editingGrade by remember { mutableStateOf<GradeEntity?>(null) }
     var editingActivity by remember { mutableStateOf<CampusActivityEntity?>(null) }
 
-    LaunchedEffect(viewModel, lifecycleOwner) {
-        lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
-        viewModel.startAutomaticUpdateCheck()
+    if (updatesEnabled) {
+        LaunchedEffect(viewModel, lifecycleOwner) {
+            lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
+            viewModel.startAutomaticUpdateCheck()
+        }
     }
 
     LaunchedEffect(initialShortcutUrl) {
@@ -172,7 +175,7 @@ fun AppRoot(
         initialSlot = null
         editorVisible = true
     }
-    val openOccurrenceDetail: (CourseEntity, SessionEntity, LocalDate) -> Unit = { course, session, date ->
+    val openOccurrenceDetail: (CourseEntity, SessionEntity?, LocalDate?) -> Unit = { course, session, date ->
         detailRequest = DetailRequest(course, session, date)
     }
     val openOverrides: (LocalDate?) -> Unit = { initialDate ->
@@ -233,7 +236,7 @@ fun AppRoot(
         }
     Scaffold(
         containerColor = if (bgActive) Color.Transparent else MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbar) },
+        snackbarHost = { if (detailRequest == null) SnackbarHost(snackbar) },
         bottomBar = {
             NavigationBar(
                 containerColor = if (bgActive) {
@@ -538,10 +541,11 @@ fun AppRoot(
     }
     }
 
-    if (!state.loading && !payCodeDialogVisible && portalInitialUrl == null &&
+    if (updatesEnabled && !state.loading && !payCodeDialogVisible && portalInitialUrl == null &&
         !editorVisible && detailRequest == null && !examEditorVisible && !overrideManagerVisible &&
         !gradeEditorVisible && editingActivity == null
     ) {
+        val availableUpdate by viewModel.availableUpdate.collectAsState()
         availableUpdate?.let { info ->
             AppUpdateDialog(
                 info = info,

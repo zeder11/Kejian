@@ -275,22 +275,6 @@ fun CampusScreen(
                             Text("出示付款码")
                         }
 
-                        if (nativePayAvailable && showPayCodeDialog) {
-                            PaymentCodeDialog(
-                                onDismiss = {
-                                    showPayCodeDialog = false
-                                    payCodeStartInSetup = false
-                                },
-                                message = message,
-                                defaultStudentId = profile.studentId,
-                                startInSetup = payCodeStartInSetup,
-                                onOpenWebPayCode = { onOpenPortal(SitPortalUrls.ECARD_QRCODE) },
-                                readSessionEpoch = viewModel::readEcardSessionEpoch,
-                                onTokenRefreshed = viewModel::onPaymentTokenRefreshed,
-                                onCredentialsCleared = viewModel::clearEcardPaymentSession
-                            )
-                        }
-
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
                                 onClick = {
@@ -706,7 +690,7 @@ fun CampusScreen(
         )
     }
 
-    if (EcardPaymentCodeClient.hasKey() && showPayCodeDialog && section != 0) {
+    if (EcardPaymentCodeClient.hasKey() && showPayCodeDialog) {
         PaymentCodeDialog(
             onDismiss = {
                 showPayCodeDialog = false
@@ -782,8 +766,9 @@ private fun GpaSection(
         state.grades.map { it.semester }.filter { it.isNotBlank() }.distinct().sortedDescending()
     }
     var selectedSemester by remember { mutableStateOf("") } // empty = all semesters
-    val summary = remember(state.grades, scale, selectedSemester) {
-        CampusLogic.summarizeGpa(state.grades, scale, selectedSemester.ifBlank { null })
+    val effectiveSemester = selectedSemester.takeIf { it in semesters }.orEmpty()
+    val summary = remember(state.grades, scale, effectiveSemester) {
+        CampusLogic.summarizeGpa(state.grades, scale, effectiveSemester.ifBlank { null })
     }
 
     var simulatorExpanded by remember { mutableStateOf(false) }
@@ -798,7 +783,7 @@ private fun GpaSection(
         ) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (selectedSemester.isBlank()) "总加权平均绩点 (GPA)" else "$selectedSemester 学期 GPA",
+                    if (effectiveSemester.isBlank()) "总加权平均绩点 (GPA)" else "$effectiveSemester 学期 GPA",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -874,7 +859,7 @@ private fun GpaSection(
                         val simulated = CampusLogic.summarizeGpa(
                             grades = state.grades,
                             scale = scale,
-                            semesterFilter = selectedSemester.ifBlank { null },
+                            semesterFilter = effectiveSemester.ifBlank { null },
                             hypotheticalCourse = c to s
                         )
                         val delta = simulated.gpa - summary.gpa
@@ -909,7 +894,7 @@ private fun GpaSection(
         }
         Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = LocalCardAlpha.current), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val visibleGrades = if (selectedSemester.isBlank()) state.grades else state.grades.filter { it.semester == selectedSemester }
+                val visibleGrades = if (effectiveSemester.isBlank()) state.grades else state.grades.filter { it.semester == effectiveSemester }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
@@ -943,13 +928,13 @@ private fun GpaSection(
                     if (semesters.isNotEmpty()) {
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FilterChip(
-                                selected = selectedSemester.isBlank(),
+                                selected = effectiveSemester.isBlank(),
                                 onClick = { selectedSemester = "" },
                                 label = { Text("全部学期") }
                             )
                             semesters.forEach { sem ->
                                 FilterChip(
-                                    selected = selectedSemester == sem,
+                                    selected = effectiveSemester == sem,
                                     onClick = { selectedSemester = sem },
                                     label = { Text(sem) }
                                 )
@@ -963,7 +948,7 @@ private fun GpaSection(
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                    } else if (selectedSemester.isBlank() && semesters.size > 1) {
+                    } else if (effectiveSemester.isBlank() && semesters.size > 1) {
                         val grouped = remember(visibleGrades) {
                             visibleGrades
                                 .groupBy { it.semester }

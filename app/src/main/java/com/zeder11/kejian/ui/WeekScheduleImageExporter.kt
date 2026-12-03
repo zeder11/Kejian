@@ -41,7 +41,6 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,7 +73,6 @@ import com.zeder11.kejian.logic.ScheduleLogic
 import com.zeder11.kejian.logic.SecondClassLogic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -801,39 +799,32 @@ internal fun WeekSharePreviewDialog(
         mutableStateOf(initialIncludeWeekend)
     }
     var previewState by remember { mutableStateOf<RenderedWeekPreview?>(null) }
-    var inFlightBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var previewError by remember { mutableStateOf<String?>(null) }
     var pendingSaveWeekend by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(snapshot, includeWeekend) {
-        val stale = previewState
         previewState = null
-        if (stale != null && !stale.bitmap.isRecycled && stale.bitmap !== inFlightBitmap) {
-            stale.bitmap.recycle()
-        }
-        val rendered = withContext(Dispatchers.Default) {
-            val bmp = WeekScheduleImageExporter.renderWeekBitmap(snapshot, includeWeekend)
-            if (!isActive) {
-                bmp.recycle()
-                throw CancellationException()
+        previewError = null
+        var unpublished: Bitmap? = null
+        try {
+            val rendered = withContext(Dispatchers.Default) {
+                WeekScheduleImageExporter.renderWeekBitmap(snapshot, includeWeekend).also { unpublished = it }
             }
-            bmp
-        }
-        previewState = RenderedWeekPreview(snapshot, includeWeekend, rendered)
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            val existing = previewState?.bitmap
-            previewState = null
-            if (existing != null && !existing.isRecycled && existing !== inFlightBitmap) {
-                existing.recycle()
-            }
+            previewState = RenderedWeekPreview(snapshot, includeWeekend, rendered)
+            // Compose can retain published bitmaps for drawing after the preview changes.
+            unpublished = null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            previewError = "预览生成失败，请重新打开分享预览"
+        } finally {
+            unpublished?.recycle()
         }
     }
 
     val currentBmp = previewState
-        ?.takeIf { it.snapshot == snapshot && it.includeWeekend == includeWeekend && !it.bitmap.isRecycled }
+        ?.takeIf { it.snapshot == snapshot && it.includeWeekend == includeWeekend }
         ?.bitmap
 
     val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
@@ -842,25 +833,26 @@ internal fun WeekSharePreviewDialog(
         if (uri != null) {
             busy = true
             scope.launch {
-                val cachedMatch = previewState
-                    ?.takeIf { it.snapshot == snapshot && it.includeWeekend == targetWeekend && !it.bitmap.isRecycled }
-                    ?.bitmap
-                val bmpToWrite = cachedMatch ?: withContext(Dispatchers.Default) {
-                    WeekScheduleImageExporter.renderWeekBitmap(snapshot, targetWeekend)
-                }
-                inFlightBitmap = bmpToWrite
-                val res = try {
+                var temporary: Bitmap? = null
+                try {
+                    val cachedMatch = previewState
+                        ?.takeIf { it.snapshot == snapshot && it.includeWeekend == targetWeekend }
+                        ?.bitmap
+                    val bmpToWrite = cachedMatch ?: withContext(Dispatchers.Default) {
+                        WeekScheduleImageExporter.renderWeekBitmap(snapshot, targetWeekend).also { temporary = it }
+                    }
                     withContext(Dispatchers.IO) {
-                        runCatching { WeekScheduleImageExporter.writePngToUri(context, uri, bmpToWrite) }
+                        WeekScheduleImageExporter.writePngToUri(context, uri, bmpToWrite)
                     }
+                    message("周课表图片已保存")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    message("保存失败：${failure.message ?: "无法写入所选文件"}")
                 } finally {
-                    if (inFlightBitmap === bmpToWrite) inFlightBitmap = null
-                    if (previewState?.bitmap !== bmpToWrite && !bmpToWrite.isRecycled) {
-                        bmpToWrite.recycle()
-                    }
+                    temporary?.recycle()
                     busy = false
                 }
-                message(if (res.isSuccess) "周课表图片已保存" else "保存失败：${res.exceptionOrNull()?.message}")
             }
         }
     }
@@ -916,7 +908,8 @@ internal fun WeekSharePreviewDialog(
                             .height(220.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator()
+                        val error = previewError
+                        if (error == null) CircularProgressIndicator() else Text(error)
                     }
                 } else {
                     Image(
@@ -938,36 +931,32 @@ internal fun WeekSharePreviewDialog(
                     enabled = !busy && currentBmp != null,
                     onClick = {
                         pendingSaveWeekend = includeWeekend
-                        saveLauncher.launch("${snapshot.suggestedFileBaseName}.png")
+                        if (!ExternalAppHelper.tryLaunch { saveLauncher.launch("${snapshot.suggestedFileBaseName}.png") }) {
+                            pendingSaveWeekend = null
+                            message("无法打开文件保存界面，请检查文件管理应用是否可用")
+                        }
                     }
                 ) { Text("保存 PNG") }
                 Button(
                     enabled = !busy && currentBmp != null,
                     onClick = {
                         val bmp = currentBmp ?: return@Button
-                        inFlightBitmap = bmp
                         busy = true
                         scope.launch {
-                            val fileResult = try {
-                                withContext(Dispatchers.IO) {
-                                    runCatching { WeekScheduleImageExporter.writeShareCachePng(context, snapshot, bmp) }
+                            try {
+                                val file = withContext(Dispatchers.IO) {
+                                    WeekScheduleImageExporter.writeShareCachePng(context, snapshot, bmp)
                                 }
+                                val chooser = WeekScheduleImageExporter.createShareIntent(context, snapshot, file)
+                                if (!ExternalAppHelper.tryLaunch { context.startActivity(chooser) }) {
+                                    message("无法打开系统分享，请检查接收图片的应用是否可用")
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                message("分享失败：${failure.message ?: "无法生成分享文件"}")
                             } finally {
-                                if (inFlightBitmap === bmp) inFlightBitmap = null
-                                if (previewState?.bitmap !== bmp && !bmp.isRecycled) {
-                                    bmp.recycle()
-                                }
                                 busy = false
-                            }
-                            fileResult.onSuccess { file ->
-                                runCatching {
-                                    val chooser = WeekScheduleImageExporter.createShareIntent(context, snapshot, file)
-                                    context.startActivity(chooser)
-                                }.onFailure {
-                                    message("分享失败：${it.message}")
-                                }
-                            }.onFailure {
-                                message("分享失败：${it.message}")
                             }
                         }
                     }

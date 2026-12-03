@@ -41,34 +41,55 @@ object ScheduleLogic {
     }
 
     fun parseWeeks(input: String, totalWeeks: Int): Result<List<Int>> {
-        if (input.isBlank()) return Result.failure(IllegalArgumentException("请填写上课周次，例如 1-16"))
         val parts = input.trim().replace('–', '-').replace('—', '-').replace('~', '-').replace('～', '-')
             .split(Regex("[,，、;；\\n]+"))
             .map { it.trim() }
             .filter { it.isNotEmpty() }
+        if (parts.isEmpty()) return Result.failure(IllegalArgumentException("请填写上课周次，例如 1-16"))
+        val weekPattern = Regex("""(\d+)(?:\s*(?:-|至)\s*(\d+))?""")
         val result = linkedSetOf<Int>()
         for (part in parts) {
-            val range = Regex("^(\\d+)\\s*(?:-|至)\\s*(\\d+)$").matchEntire(part)
-            val single = Regex("^\\d+$").matchEntire(part)
-            val start: Int
-            val end: Int
-            when {
-                range != null -> {
-                    start = range.groupValues[1].toInt()
-                    end = range.groupValues[2].toInt()
-                }
-                single != null -> {
-                    start = part.toInt()
-                    end = start
-                }
-                else -> return Result.failure(IllegalArgumentException("“$part”看不懂，请写成 1-16、3-10 或 1,3,5"))
-            }
-            if (start < 1 || end > totalWeeks || start > end) {
+            val match = weekPattern.matchEntire(part)
+                ?: return Result.failure(IllegalArgumentException("“$part”看不懂，请写成 1-16、3-10 或 1,3,5"))
+            val start = match.groupValues[1].toIntOrNull()
+            val end = (match.groups[2]?.value ?: match.groupValues[1]).toIntOrNull()
+            if (start == null || end == null || start < 1 || end > totalWeeks || start > end) {
                 return Result.failure(IllegalArgumentException("周次“$part”超出 1-$totalWeeks 或顺序反了"))
             }
             result += start..end
         }
         return Result.success(result.sorted())
+    }
+
+    fun validatePeriodTimes(periods: List<PeriodTime>) {
+        require(periods.size in 1..20) { "每天节次数请在 1 到 20 之间" }
+        var previousEnd = LocalTime.MIN
+        periods.forEachIndexed { index, period ->
+            val start = runCatching { LocalTime.parse(period.start.trim()) }
+                .getOrElse { throw IllegalArgumentException("第 ${index + 1} 节开始时间请写成 08:00") }
+            val end = runCatching { LocalTime.parse(period.end.trim()) }
+                .getOrElse { throw IllegalArgumentException("第 ${index + 1} 节结束时间请写成 08:45") }
+            require(end > start) { "第 ${index + 1} 节结束时间必须晚于开始时间" }
+            require(start >= previousEnd) { "第 ${index + 1} 节开始时间不能早于第 $index 节结束时间" }
+            previousEnd = end
+        }
+    }
+
+    /** Suggests the next non-overlapping period after the last period, or null when >= 20 or at 23:59. */
+    fun suggestNextPeriodTime(periods: List<PeriodTime>): PeriodTime? {
+        val nextIndex = periods.size + 1
+        if (nextIndex > 20) return null
+        if (periods.isEmpty()) return PeriodTime(1, "08:00", "08:45")
+        val lastEnd = runCatching { LocalTime.parse(periods.last().end.trim()) }.getOrNull()
+            ?: return PeriodTime(nextIndex, "23:00", "23:45")
+        val maxEndMin = 23 * 60 + 59
+        val minStartMin = lastEnd.hour * 60 + lastEnd.minute + if (lastEnd.second > 0 || lastEnd.nano > 0) 1 else 0
+        if (minStartMin >= maxEndMin) return null
+        val startMin = if (minStartMin + 10 < maxEndMin) minStartMin + 10 else minStartMin
+        val endMin = minOf(startMin + 45, maxEndMin)
+        val startStr = LocalTime.of(startMin / 60, startMin % 60).toString().take(5)
+        val endStr = LocalTime.of(endMin / 60, endMin % 60).toString().take(5)
+        return PeriodTime(nextIndex, startStr, endStr)
     }
 
     /** Formats sorted distinct week numbers into compact ranges (e.g. "1-4,7-10"). */
@@ -136,6 +157,7 @@ object ScheduleLogic {
                 val last = settings.periods.getOrNull(session.endPeriod - 1) ?: return@mapNotNull null
                 val start = runCatching { LocalTime.parse(first.start) }.getOrElse { return@mapNotNull null }
                 val end = runCatching { LocalTime.parse(last.end) }.getOrElse { return@mapNotNull null }
+                if (end <= start) return@mapNotNull null
                 val customLocation = ex?.overrideLocation?.trim().orEmpty()
                 ClassOccurrence(
                     course = course,
@@ -146,7 +168,7 @@ object ScheduleLogic {
                     hasLocationOverride = customLocation.isNotBlank()
                 )
             }
-            .sortedBy { it.start }
+            .sortedWith(compareBy({ it.start }, { it.course.name }))
 
         return DaySchedulePlan(date, override, effectiveWeek, effectiveWeekday, occurrences)
     }
@@ -296,7 +318,7 @@ object ScheduleLogic {
 
     /**
      * Finds exam reminder triggers within [horizonDays] (capped at [maxCount]),
-     * falling back to the earliest future reminder if none fall inside the horizon window.
+     * falling back to reminders at the earliest future trigger if the horizon window is empty.
      */
     fun upcomingExamReminderEvents(
         now: LocalDateTime,
@@ -310,7 +332,10 @@ object ScheduleLogic {
         val safeMax = maxCount.coerceAtLeast(1)
         val horizonEnd = now.plusDays(horizonDays.coerceAtLeast(1L))
         val withinHorizon = all.filter { !it.triggerAt.isAfter(horizonEnd) }.take(safeMax)
-        return withinHorizon.ifEmpty { listOf(all.first()) }
+        return withinHorizon.ifEmpty {
+            val firstTrigger = all.first().triggerAt
+            all.take(safeMax).takeWhile { it.triggerAt == firstTrigger }
+        }
     }
 
     private fun allUpcomingExamReminderEvents(
@@ -352,7 +377,7 @@ object ScheduleLogic {
                     candidates += ExamReminderEvent(
                         exam = exam,
                         stage = ExamReminderStage.MINUTES_BEFORE,
-                        minutesBefore = settings.examMinutesBefore,
+                        minutesBefore = lead.toInt(),
                         startAt = startAt,
                         endAt = endAt,
                         triggerAt = leadTrigger
@@ -728,7 +753,7 @@ object ScheduleLogic {
 
     /**
      * Collects upcoming single-date campus activity reminders (pre-start + post-activity evaluation)
-     * within [horizonDays] (capped at [maxCount]). Falls back to the earliest future reminder beyond
+     * within [horizonDays] (capped at [maxCount]). Falls back to the first group of future reminders beyond
      * [horizonDays] when none fall inside the window so activities >7 days away still schedule cleanly.
      */
     fun upcomingCampusActivityReminderEvents(
@@ -779,7 +804,8 @@ object ScheduleLogic {
         val sorted = allFuture.sortedWith(compareBy({ it.triggerAt }, { it.startAt }, { it.activity.id }))
         val inHorizon = sorted.filter { !it.triggerAt.isAfter(horizonEnd) }.take(safeMax)
         if (inHorizon.isNotEmpty()) return inHorizon
-        return sorted.take(1)
+        val firstTrigger = sorted.firstOrNull()?.triggerAt ?: return emptyList()
+        return sorted.take(safeMax).takeWhile { it.triggerAt == firstTrigger }
     }
 }
 

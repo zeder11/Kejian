@@ -17,7 +17,9 @@ data class CsvPreviewRow(
     val teacher: String,
     val note: String,
     val parseError: String? = null,
-    val conflictError: String? = null
+    val conflictError: String? = null,
+    val courseCode: String = "",
+    val teachingClass: String = ""
 ) {
     val error: String? get() = parseError ?: conflictError
     val isValid: Boolean get() = error == null
@@ -113,6 +115,31 @@ object CsvScheduleCodec {
         return CsvImportPreview(updated, replaceAll, allowConflict)
     }
 
+    internal fun prepareNewSemesterImport(
+        preview: CsvImportPreview,
+        settings: SemesterSettings
+    ): CsvImportPreview {
+        val filtered = revalidate(
+            preview.rows.filter { it.isValid },
+            emptyList(),
+            emptyList(),
+            replaceAll = true,
+            allowConflict = preview.allowConflict
+        )
+        require(filtered.rows.isNotEmpty()) { "该 CSV 中没有可导入的有效课程行，请检查后重新选择" }
+        val invalidRow = filtered.rows.firstOrNull { !it.isValid }
+        if (invalidRow != null) {
+            throw IllegalArgumentException("第 ${invalidRow.lineNumber} 行${invalidRow.error}，请修改 CSV 后重新选择")
+        }
+        require(filtered.rows.none { (it.endPeriod ?: 0) > settings.periods.size }) {
+            "所选作息节数少于 CSV 课表最大节次，请重新选择 CSV"
+        }
+        require(filtered.rows.none { row -> row.weeks.any { it !in 1..settings.totalWeeks } }) {
+            "CSV 课表有课程超出新学期的总周数，请重新选择 CSV"
+        }
+        return filtered
+    }
+
     fun buildImportData(
         preview: CsvImportPreview,
         existingCourses: List<CourseEntity>,
@@ -124,7 +151,8 @@ object CsvScheduleCodec {
 
         val courseList = if (preview.replaceAll) mutableListOf() else existingCourses.toMutableList()
         val sessionList = if (preview.replaceAll) mutableListOf() else existingSessions.toMutableList()
-        val courseByName = courseList.associateBy { it.name.trim() }.toMutableMap()
+        val courseByName = courseList.filter { it.kind == CourseKind.SCHEDULED }
+            .associateBy { it.name.trim() }.toMutableMap()
         var nextColor = courseList.size
 
         for (row in validRows) {
@@ -134,7 +162,9 @@ object CsvScheduleCodec {
                 val merged = existing.copy(
                     teacher = existing.teacher.ifBlank { row.teacher },
                     location = existing.location.ifBlank { row.location },
-                    note = existing.note.ifBlank { row.note }
+                    note = existing.note.ifBlank { row.note },
+                    courseCode = row.courseCode.ifBlank { existing.courseCode },
+                    teachingClass = row.teachingClass.ifBlank { existing.teachingClass }
                 )
                 if (merged != existing) {
                     val idx = courseList.indexOfFirst { it.id == existing.id }
@@ -148,7 +178,9 @@ object CsvScheduleCodec {
                     teacher = row.teacher,
                     location = row.location,
                     colorIndex = nextColor++ % 6,
-                    note = row.note
+                    note = row.note,
+                    courseCode = row.courseCode,
+                    teachingClass = row.teachingClass
                 ).also {
                     courseList += it
                     courseByName[trimmedName] = it
@@ -172,18 +204,17 @@ object CsvScheduleCodec {
         columns: Map<String, Int>,
         settings: SemesterSettings
     ): CsvPreviewRow {
-        fun cell(key: String, fallbackIdx: Int): String =
-            cols.getOrNull(columns[key] ?: fallbackIdx)?.trim().orEmpty()
+        fun cell(key: String): String = columns[key]?.let { cols.getOrNull(it) }?.trim().orEmpty()
 
-        val name = cell("name", 0)
-        val rawWeekday = cell("weekday", 1)
-        val rawStart = cell("start", 2)
-        val rawEnd = cell("end", 3)
-        val rawWeeks = cell("weeks", 4)
-        val rawWeekType = cell("weekType", 5)
-        val location = cell("location", 6)
-        val teacher = cell("teacher", 7)
-        val note = cell("note", 8)
+        val name = cell("name")
+        val rawWeekday = cell("weekday")
+        val rawStart = cell("start")
+        val rawEnd = cell("end")
+        val rawWeeks = cell("weeks")
+        val rawWeekType = cell("weekType")
+        val location = cell("location")
+        val teacher = cell("teacher")
+        val note = cell("note")
 
         val weekday = parseWeekday(rawWeekday)
         val startPeriod = rawStart.toIntOrNull()
@@ -219,7 +250,9 @@ object CsvScheduleCodec {
             location = location,
             teacher = teacher,
             note = note,
-            parseError = error
+            parseError = error,
+            courseCode = cell("courseCode"),
+            teachingClass = cell("teachingClass")
         )
     }
 
@@ -261,19 +294,45 @@ object CsvScheduleCodec {
     )
 
     private fun mapHeaderColumns(header: List<String>): Map<String, Int> {
-        val map = defaultColumnMap().toMutableMap()
+        val map = mutableMapOf<String, Int>()
+        val bestPriority = mutableMapOf<String, Int>()
+        fun assign(key: String, idx: Int, priority: Int) {
+            if (priority > (bestPriority[key] ?: 0)) {
+                map[key] = idx
+                bestPriority[key] = priority
+            }
+        }
         header.forEachIndexed { idx, raw ->
             val col = raw.trim()
             when {
-                col.contains("课程") -> map["name"] = idx
-                col.contains("星期") || col == "周几" -> map["weekday"] = idx
-                col.contains("开始") -> map["start"] = idx
-                col.contains("结束") -> map["end"] = idx
-                col.contains("单双") -> map["weekType"] = idx
-                col.contains("周次") || col == "周数" -> map["weeks"] = idx
-                col.contains("教室") || col.contains("地点") -> map["location"] = idx
-                col.contains("教师") || col.contains("老师") -> map["teacher"] = idx
-                col.contains("备注") -> map["note"] = idx
+                col in setOf("星期", "星期几", "周几") -> assign("weekday", idx, 2)
+                col.contains("星期") || col.contains("周几") -> assign("weekday", idx, 1)
+                col in setOf("开始节", "开始节次", "起始节", "起始节次") || (col.contains("开始") && col.contains("节")) ->
+                    assign("start", idx, 2)
+                col.contains("开始") && !col.contains("时间") && !col.contains("日期") && !col.contains("周") ->
+                    assign("start", idx, 1)
+                col in setOf("结束节", "结束节次", "终止节", "终止节次") || (col.contains("结束") && col.contains("节")) ->
+                    assign("end", idx, 2)
+                col.contains("结束") && !col.contains("时间") && !col.contains("日期") && !col.contains("周") ->
+                    assign("end", idx, 1)
+                col in setOf("单双周", "单双") -> assign("weekType", idx, 2)
+                col.contains("单双") -> assign("weekType", idx, 1)
+                col in setOf("周次", "周数", "上课周次") -> assign("weeks", idx, 2)
+                col.contains("周次") || col == "周数" -> assign("weeks", idx, 1)
+                col in setOf("教室", "地点", "上课地点", "上课教室") -> assign("location", idx, 2)
+                col.contains("教室") || col.contains("地点") -> assign("location", idx, 1)
+                col in setOf("教师", "老师", "任课教师", "授课教师") -> assign("teacher", idx, 2)
+                col.contains("教师") || col.contains("老师") -> assign("teacher", idx, 1)
+                col in setOf("备注", "说明") -> assign("note", idx, 2)
+                col.contains("备注") -> assign("note", idx, 1)
+                col == "课程代码" -> assign("courseCode", idx, 2)
+                col == "课程编号" -> assign("courseCode", idx, 1)
+                col == "教学班" -> assign("teachingClass", idx, 2)
+                col == "教学班名称" -> assign("teachingClass", idx, 1)
+                col in setOf("课程", "课程名", "课程名称") || col.contains("课程名") -> assign("name", idx, 2)
+                col.contains("课程") && !col.contains("代码") && !col.contains("编号") && !col.contains("号") &&
+                    !col.contains("类型") && !col.contains("性质") && !col.contains("学分") ->
+                    assign("name", idx, 1)
             }
         }
         return map
@@ -285,6 +344,7 @@ object CsvScheduleCodec {
         var currentRow = mutableListOf<String>()
         val field = StringBuilder()
         var inQuotes = false
+        var justClosedQuote = false
         var i = 0
         while (i < input.length) {
             val c = input[i]
@@ -296,13 +356,46 @@ object CsvScheduleCodec {
                         continue
                     } else {
                         inQuotes = false
+                        justClosedQuote = true
                     }
                 } else {
                     field.append(c)
                 }
+            } else if (justClosedQuote) {
+                when (c) {
+                    ' ', '\t' -> Unit
+                    ',' -> {
+                        currentRow += field.toString()
+                        field.setLength(0)
+                        justClosedQuote = false
+                    }
+                    '\r' -> {
+                        currentRow += field.toString()
+                        field.setLength(0)
+                        rows += currentRow
+                        currentRow = mutableListOf()
+                        justClosedQuote = false
+                        if (i + 1 < input.length && input[i + 1] == '\n') i++
+                    }
+                    '\n' -> {
+                        currentRow += field.toString()
+                        field.setLength(0)
+                        rows += currentRow
+                        currentRow = mutableListOf()
+                        justClosedQuote = false
+                    }
+                    else -> throw IllegalArgumentException("CSV 第 ${rows.size + 1} 条记录的引号格式不正确，请检查后重新导入")
+                }
             } else {
                 when (c) {
-                    '"' -> inQuotes = true
+                    '"' -> {
+                        if (field.isEmpty() || field.all { it == ' ' || it == '\t' }) {
+                            field.setLength(0)
+                            inQuotes = true
+                        } else {
+                            field.append('"')
+                        }
+                    }
                     ',' -> {
                         currentRow += field.toString()
                         field.setLength(0)
@@ -325,6 +418,7 @@ object CsvScheduleCodec {
             }
             i++
         }
+        require(!inQuotes) { "CSV 第 ${rows.size + 1} 条记录的双引号未闭合，请检查后重新导入" }
         if (field.isNotEmpty() || currentRow.isNotEmpty()) {
             currentRow += field.toString()
             rows += currentRow
