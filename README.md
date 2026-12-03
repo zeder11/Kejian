@@ -4,7 +4,7 @@
 
 **专为上海应用技术大学（SIT）同学打造的纯本地、无广告 Android 原生课表与校园助手**
 
-![Version](https://img.shields.io/badge/Version-v1.0.0-174e4b)
+![Version](https://img.shields.io/badge/Version-v1.0.1-174e4b)
 ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-2e7d5b)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue)
@@ -35,7 +35,7 @@
 - **课程待办与线上课**：支持课堂作业/实验待办、网课独立管理及每周汇总提醒。
 
 ### 2. 上应大校内数据本地同步（经由融合门户）
-- **正方教务（课表 / 考试 / 成绩与绩点）**：内置融合门户托管引导，完成统一身份认证后自动展开「业务系统 → 教务系统」同步本学期课表（导入前可核对学期与变更对比）、考试时间地点及历年成绩绩点。
+- **正方教务（课表 / 考试 / 成绩与绩点）**：完成统一身份认证后，可从融合门户同步课表、考试及历年成绩。导入前可核对学期与变更，课程详情支持查看课程代码和教学班。
 - **学工第二课堂（`xg.sit.edu.cn`）**：一键拉取学分汇总、认定明细与已报名活动，支持 2024 级 / 2019–2023 级及自定义毕业学分方案核算，单次活动可联动写入课表与会前提醒；切换账号时自动核验学号防串账。
 - **电子校园卡与官网付款码**：自动同步校园卡余额、本月/上月流水及绑定宿舍余电（需从融合门户进入）；付款码快捷入口内置网页版官码页与亮屏保护。
 
@@ -50,7 +50,7 @@
 
 ## 安装与使用
 
-1. 前往本仓库 [Releases 页面](https://github.com/zeder11/Kejian/releases) 下载最新的 `KeJian-v1.0.0-release.apk`（支持 Android 8.0 及以上系统）。
+1. 从本仓库 Releases 下载 `KeJian-v1.0.1-release.apk`。支持 Android 8.0 及以上系统。[前往 Releases](https://github.com/zeder11/Kejian/releases)
 2. 如果你手机上此前已安装过同签名的旧版正式 APK，可直接覆盖升级；Debug 与 Release 签名不同，切换前请先在「我的 → 数据与备份」导出 JSON 备份。
 3. **校园网提示**：校内正方教务与学工系统受学校内网策略限制，离校使用时需先连接学校 **EasyConnect VPN**；统一身份认证或登录异常时，按引导提示点「查看网页」完成认证即可恢复同步。
 
@@ -75,9 +75,9 @@ cd Kejian
 ## 技术栈
 
 - **语言与界面**：Kotlin 1.9 + Jetpack Compose (Material 3) + AndroidX Glance/AppWidget
-- **本地存储**：Room (SQLite, schema v9 含完整迁移测试) + Preferences DataStore
+- **本地存储** Room（SQLite，schema v10 含迁移测试）和 Preferences DataStore
 - **网页托管同步**：Android WebView + `WebViewCompat.addWebMessageListener` + 原生 JS 桥接
-- **工程质量**：`150+` 条 JVM 单元测试 + Compose / Room 仪器测试 + Release Lint
+- **工程质量** `200+` 条 JVM 单元测试、Compose / Room 仪器测试和 Release Lint
 
 ## 隐私与免责声明
 
