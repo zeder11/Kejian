@@ -49,8 +49,8 @@ android {
         applicationId = "com.zeder11.kejian"
         minSdk = 26
         targetSdk = 34
-        versionCode = 35
-        versionName = "1.0.0"
+        versionCode = 38
+        versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
         buildConfigField("String", "ECARD_SM4_KEY", "\"$ecardSm4Key\"")
