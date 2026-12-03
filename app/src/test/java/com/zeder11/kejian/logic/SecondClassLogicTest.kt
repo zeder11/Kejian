@@ -33,6 +33,68 @@ import java.time.LocalDateTime
 class SecondClassLogicTest {
 
     @Test
+    fun syncAddsNewlyScheduledOrApprovedActivitiesWithoutOverridingManuallyHiddenOnes() {
+        val approved = CampusActivityEntity(
+            id = "incoming",
+            schoolEventId = "test-event",
+            title = "测试活动",
+            date = "2026-12-20",
+            startTime = "14:00",
+            endTime = "15:00",
+            showInSchedule = true,
+            source = "xg",
+            note = "主办：测试 · 审核：审核通过"
+        )
+        val noTime = approved.copy(
+            id = "local-event",
+            date = null,
+            startTime = null,
+            endTime = null,
+            showInSchedule = false,
+            reminderEnabled = true,
+            remindEvaluate = true
+        )
+        val scheduled = SecondClassLogic.mergeSyncedActivity(noTime, approved)
+        assertTrue(scheduled.timeAdded)
+        assertEquals("local-event", scheduled.activity.id)
+        assertTrue(SecondClassLogic.isSchedulable(scheduled.activity))
+        assertTrue(scheduled.activity.reminderEnabled)
+        assertTrue(scheduled.activity.remindEvaluate)
+
+        val pending = approved.copy(showInSchedule = false, note = "审核：待审核")
+        assertTrue(SecondClassLogic.mergeSyncedActivity(pending, approved).activity.showInSchedule)
+        val hidden = approved.copy(showInSchedule = false)
+        assertFalse(SecondClassLogic.mergeSyncedActivity(hidden, approved).activity.showInSchedule)
+        val partial = approved.copy(showInSchedule = false, note = "主办：测试更新")
+        val hiddenAfterPartial = SecondClassLogic.mergeSyncedActivity(hidden, partial).activity
+        assertFalse(SecondClassLogic.mergeSyncedActivity(hiddenAfterPartial, approved).activity.showInSchedule)
+    }
+
+    @Test
+    fun cancelledActivityCanReturnToScheduleAfterTheSchoolRestoresRegistration() {
+        val cancelled = CampusActivityEntity(
+            id = "local-event",
+            schoolEventId = "test-event",
+            title = "测试活动",
+            date = "2026-12-20",
+            startTime = "14:00",
+            endTime = "15:00",
+            schoolStatus = CampusActivityStatus.CANCELLED,
+            showInSchedule = false,
+            reminderEnabled = false,
+            source = "xg",
+            note = "审核：已取消"
+        )
+        val pending = cancelled.copy(schoolStatus = CampusActivityStatus.REGISTERED, note = "审核：待审核")
+        assertEquals(CampusActivityStatus.CANCELLED, SecondClassLogic.mergeSyncedActivity(cancelled, pending).activity.schoolStatus)
+        val approved = pending.copy(showInSchedule = true, note = "审核：报名成功")
+        val restored = SecondClassLogic.mergeSyncedActivity(cancelled, approved).activity
+        assertEquals(CampusActivityStatus.REGISTERED, restored.schoolStatus)
+        assertTrue(SecondClassLogic.isSchedulable(restored))
+        assertFalse(restored.reminderEnabled)
+    }
+
+    @Test
     fun fixedPointParsingAndFormattingAvoidFloatDrift() {
         assertEquals(475, SecondClassLogic.parseCreditsScaled("4.75"))
         assertEquals(535, SecondClassLogic.parseCreditsScaled("5.35"))
@@ -116,6 +178,41 @@ class SecondClassLogicTest {
 
         val aesthetic = dashboard.categories.first { it.rule.category == SecondClassCategory.AESTHETIC }
         assertTrue(aesthetic.meetsCategory)
+    }
+
+    @Test
+    fun estimatesLinkedToExistingCertifiedRecordsAreExcludedAtEveryLevel() {
+        val estimate = SecondClassRecordEntity(
+            id = "estimate",
+            title = "示例讲座",
+            category = SecondClassCategory.MORAL,
+            subCategory = "moral_lecture",
+            creditsScaled = 15
+        )
+        val certified = estimate.copy(
+            id = "certified",
+            status = SecondClassRecordStatus.CERTIFIED,
+            source = "xg"
+        )
+        val config = SecondClassConfig(summary = SecondClassSummarySnapshot(effectiveCreditsScaled = 15))
+        val dashboard = SecondClassLogic.evaluate(
+            config,
+            listOf(
+                certified,
+                estimate.copy(linkedRecordId = certified.id),
+                estimate.copy(id = "unlinked"),
+                estimate.copy(id = "blank-link", linkedRecordId = " "),
+                estimate.copy(id = "missing-link", linkedRecordId = "missing"),
+                estimate.copy(id = "linked-to-estimate", linkedRecordId = "unlinked")
+            )
+        )
+
+        assertEquals(15, dashboard.schoolEffectiveCreditsScaled)
+        assertEquals(60, dashboard.totalEstimatedScaled)
+        val moral = dashboard.categories.single { it.rule.category == SecondClassCategory.MORAL }
+        assertEquals(15, moral.certifiedRecordsScaled)
+        assertEquals(60, moral.estimatedScaled)
+        assertEquals(60, moral.subItems.single { it.rule.key == "moral_lecture" }.estimatedScaled)
     }
 
     @Test
@@ -555,7 +652,7 @@ class SecondClassLogicTest {
     fun parseSecondClassAllJson_preservesEmptyPartialAndFailedPerSectionOutcomes() {
         val raw = """
             {
-              "studentId": "2025000001",
+              "studentId": "2510724109",
               "summary": {
                 "routePath": "/dektxf/xfqktj",
                 "fields": { "第二课堂得分": "5.35", "学分": "4.75" }
@@ -588,7 +685,7 @@ class SecondClassLogicTest {
         val raw = """
             {
               "routePath": "/apply-manage/group/xshd",
-              "studentId": "2025000001",
+              "studentId": "2510724109",
               "status": "COMPLETE",
               "items": [
                 {

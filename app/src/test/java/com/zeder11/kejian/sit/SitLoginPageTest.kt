@@ -6,6 +6,17 @@ import org.junit.Test
 
 class SitLoginPageTest {
     @Test
+    fun sessionSuffixIsAllowedOnlyOnTheExactLoginPath() {
+        assertTrue(SitLoginPage.matches("${SitLoginPage.URL};jsessionid=ABC_123.-node?service=test"))
+        assertFalse(SitLoginPage.matches("${SitLoginPage.URL};jsessionid="))
+        assertFalse(SitLoginPage.matches("${SitLoginPage.URL};jsessionid=abc%2Fxyz"))
+        assertFalse(SitLoginPage.matches("${SitLoginPage.URL};jsessionid=abc/next"))
+        assertFalse(SitLoginPage.matches("${SitLoginPage.URL}2;jsessionid=abc"))
+        assertFalse(SitLoginPage.matches("https://authserver.sit.edu.cn/authserver/other/../login;jsessionid=abc"))
+        assertFalse(SitLoginPage.matches("https://authserver.sit.edu.cn/authserver/other/%2e%2e/login"))
+    }
+
+    @Test
     fun credentialFillingRequiresTheExactOfficialLoginPage() {
         assertTrue(SitLoginPage.matches(SitLoginPage.URL))
         assertTrue(SitLoginPage.matches("https://authserver.sit.edu.cn:443/authserver/login?service=example"))

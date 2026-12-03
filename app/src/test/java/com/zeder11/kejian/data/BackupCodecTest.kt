@@ -6,6 +6,64 @@ import org.junit.Test
 
 class BackupCodecTest {
     @Test
+    fun courseCodeAndTeachingClassRoundTripInV7BackupAndArchivedSemester() {
+        val settings = SemesterSettings("2026-09-07")
+        val course = CourseEntity(
+            id = "c-metadata",
+            name = "合成课程",
+            portalSectionId = "section-id",
+            courseCode = "001234",
+            teachingClass = "合成教学班（跨专业合班）"
+        )
+        val sessions = listOf(SessionEntity("s-metadata", course.id, 1, 1, 2, weeks = listOf(1)))
+        val archivePayload = ArchivedSemesterPayload(settings = settings, courses = listOf(course), sessions = sessions)
+        val backup = BackupData(
+            exportedAt = "2026-12-03T00:00:00Z",
+            settings = settings,
+            courses = listOf(course),
+            sessions = sessions,
+            archivedSemesters = listOf(
+                ArchivedSemesterEntity(
+                    id = "metadata-archive",
+                    name = "测试归档",
+                    firstWeekMonday = settings.firstWeekMonday,
+                    totalWeeks = settings.totalWeeks,
+                    courseCount = 1,
+                    archivedAt = "2026-12-03T00:00:00Z",
+                    snapshotJson = BackupCodec.encodeArchivePayload(archivePayload)
+                )
+            )
+        )
+
+        val restored = BackupCodec.decodeAndValidate(BackupCodec.encode(backup))
+        assertEquals(7, restored.schemaVersion)
+        assertEquals(backup, restored)
+        assertEquals(archivePayload, BackupCodec.decodeArchivePayload(restored.archivedSemesters.single().snapshotJson))
+    }
+
+    @Test
+    fun legacyBackupsAndArchivesDefaultMissingCourseMetadataToEmptyStrings() {
+        val scheduleJson = """
+            "settings": {"firstWeekMonday": "2026-09-07", "totalWeeks": 16},
+            "courses": [{"id": "c1", "name": "旧课程", "portalSectionId": "old-section"}],
+            "sessions": [{"id": "s1", "courseId": "c1", "weekday": 1, "startPeriod": 1, "endPeriod": 2, "weeks": [1]}]
+        """.trimIndent()
+        for (version in 1..7) {
+            val oldBackup = """{"schemaVersion": $version, "exportedAt": "2026-12-03T00:00:00Z", $scheduleJson}"""
+            val restored = BackupCodec.decodeAndValidate(oldBackup)
+            assertEquals(version, restored.schemaVersion)
+            val course = restored.courses.single()
+            assertEquals("old-section", course.portalSectionId)
+            assertEquals("v$version courseCode", "", course.courseCode)
+            assertEquals("v$version teachingClass", "", course.teachingClass)
+        }
+        val oldArchive = BackupCodec.decodeArchivePayload("""{"formatVersion": 1, $scheduleJson}""")
+        assertEquals("", oldArchive.courses.single().courseCode)
+        assertEquals("", oldArchive.courses.single().teachingClass)
+        assertEquals("c1", oldArchive.sessions.single().courseId)
+    }
+
+    @Test
     fun sampleData_roundTripsAndValidates() {
         val sample = SampleData.create()
         val backup = BackupData(
@@ -53,6 +111,24 @@ class BackupCodecTest {
                 )
             }.isFailure
         )
+    }
+
+    @Test
+    fun decodeAndValidate_rejectsTwoAdjustmentsForSameDateAndSession() {
+        val sample = SampleData.create()
+        val adjustment = SessionExceptionEntity(date = "2026-09-15", sessionId = sample.sessions.first().id, cancelled = true)
+        val backup = BackupData(
+            exportedAt = "2026-11-17T12:00:00Z",
+            settings = sample.settings,
+            courses = sample.courses,
+            sessions = sample.sessions,
+            sessionExceptions = listOf(adjustment, adjustment.copy(date = "2026-09-22"))
+        )
+        assertEquals(backup.sessionExceptions, BackupCodec.decodeAndValidate(BackupCodec.encode(backup)).sessionExceptions)
+
+        val duplicate = backup.copy(sessionExceptions = listOf(adjustment, adjustment.copy(cancelled = false)))
+        val result = runCatching { BackupCodec.decodeAndValidate(BackupCodec.encode(duplicate)) }
+        assertEquals("备份中有重复的单次调整记录", result.exceptionOrNull()?.message)
     }
 
     @Test

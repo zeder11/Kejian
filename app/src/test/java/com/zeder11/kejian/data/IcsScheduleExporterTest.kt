@@ -13,6 +13,58 @@ class IcsScheduleExporterTest {
         ics.replace("\r\n ", "").split("\r\n")
 
     @Test
+    fun export_skipsOnlyInvertedEventsFromAnOldBellSchedule() {
+        val settings = SemesterSettings(
+            firstWeekMonday = "2026-09-14", totalWeeks = 1,
+            periods = listOf(PeriodTime(1, "10:00", "10:45"), PeriodTime(2, "09:00", "09:45"))
+        )
+        val course = CourseEntity("c", "物理")
+        val invalid = SessionEntity("bad", "c", weekday = 1, startPeriod = 1, endPeriod = 2, weeks = listOf(1))
+        val valid = invalid.copy(id = "good", weekday = 2, startPeriod = 2)
+        val lines = unfold(IcsScheduleExporter.export(listOf(course), listOf(invalid, valid), settings))
+
+        assertEquals(1, lines.count { it == "BEGIN:VEVENT" })
+        assertTrue(lines.contains("DTSTART;TZID=Asia/Shanghai:20260915T090000"))
+        assertTrue(lines.contains("DTEND;TZID=Asia/Shanghai:20260915T094500"))
+    }
+
+    @Test
+    fun export_skipsZeroDurationAndInvertedMakeupEventsFromOldBellSchedule() {
+        val settings = SemesterSettings(
+            firstWeekMonday = "2026-09-14",
+            totalWeeks = 1,
+            periods = listOf(
+                PeriodTime(1, "08:00", "08:45"),
+                PeriodTime(2, "07:15", "08:00"),
+                PeriodTime(3, "10:00", "10:45")
+            )
+        )
+        val course = CourseEntity("c", "物理")
+        val zeroDuration = SessionEntity("zero", "c", weekday = 1, startPeriod = 1, endPeriod = 2, weeks = listOf(1))
+        val valid = SessionEntity("good", "c", weekday = 1, startPeriod = 3, endPeriod = 3, weeks = listOf(1))
+        val makeup = DayOverrideEntity(
+            date = "2026-09-19",
+            type = DayOverrideType.MAKEUP,
+            targetWeek = 1,
+            targetWeekday = 1,
+            note = "补周一"
+        )
+        val lines = unfold(
+            IcsScheduleExporter.export(
+                courses = listOf(course),
+                sessions = listOf(zeroDuration, valid),
+                settings = settings,
+                dayOverrides = listOf(makeup)
+            )
+        )
+
+        assertEquals(2, lines.count { it == "BEGIN:VEVENT" })
+        assertTrue(lines.contains("DTSTART;TZID=Asia/Shanghai:20260914T100000"))
+        assertTrue(lines.contains("DTSTART;TZID=Asia/Shanghai:20260919T100000"))
+        assertFalse(lines.any { it.contains("T080000") })
+    }
+
+    @Test
     fun export_generatesValidRfc5545WithOverridesExceptionsAndOutOfTermExams() {
         val monday = "2026-09-14" // Week 1 Monday
         val settings = SemesterSettings(

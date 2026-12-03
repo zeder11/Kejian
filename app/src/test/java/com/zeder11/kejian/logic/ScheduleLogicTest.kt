@@ -1,11 +1,13 @@
 package com.zeder11.kejian.logic
 
+import com.zeder11.kejian.data.CampusActivityEntity
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.CourseKind
 import com.zeder11.kejian.data.CourseTodoEntity
 import com.zeder11.kejian.data.DayOverrideEntity
 import com.zeder11.kejian.data.DayOverrideType
 import com.zeder11.kejian.data.ExamEntity
+import com.zeder11.kejian.data.PeriodTime
 import com.zeder11.kejian.data.ReminderSettings
 import com.zeder11.kejian.data.SampleData
 import com.zeder11.kejian.data.SemesterSettings
@@ -17,6 +19,7 @@ import com.zeder11.kejian.data.xuhuiPeriodTimes
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -24,6 +27,45 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 
 class ScheduleLogicTest {
+    @Test
+    fun examReminderFallbackKeepsTiedDayBeforeTriggersAndClampsLeadTime() {
+        val now = LocalDateTime.parse("2026-11-18T12:00")
+        val first = ExamEntity("e1", "测试考试一", date = "2026-12-20", startTime = "09:00", endTime = "11:00")
+        val second = first.copy(id = "e2", title = "测试考试二", startTime = "13:00", endTime = "15:00")
+        val later = first.copy(id = "e3", date = "2026-12-21")
+        val settings = ReminderSettings(examReminderEnabled = true, examDayBeforeEnabled = true, examMinutesBefore = 999)
+        val exams = listOf(later, second, first)
+
+        val fallback = ScheduleLogic.upcomingExamReminderEvents(now, exams, settings)
+        assertEquals(listOf("e1", "e2"), fallback.map { it.exam.id })
+        assertTrue(fallback.all { it.stage == ExamReminderStage.DAY_BEFORE && it.triggerAt == LocalDateTime.parse("2026-12-19T19:00") })
+        assertEquals(listOf("e1"), ScheduleLogic.upcomingExamReminderEvents(now, exams, settings, maxCount = 1).map { it.exam.id })
+
+        val lead = ScheduleLogic.nextExamReminderEvent(LocalDateTime.parse("2026-12-19T20:00"), exams, settings)!!
+        assertEquals(ExamReminderStage.MINUTES_BEFORE, lead.stage)
+        assertEquals(240, lead.minutesBefore)
+        assertEquals(LocalDateTime.parse("2026-12-20T05:00"), lead.triggerAt)
+    }
+
+    @Test
+    fun campusActivityReminderFallbackKeepsAllTiedEarliestTriggersUpToLimit() {
+        val now = LocalDateTime.parse("2026-11-18T12:00")
+        val activity = CampusActivityEntity(
+            id = "a1",
+            title = "测试讲座",
+            date = "2026-12-20",
+            startTime = "15:00",
+            endTime = "16:00",
+            reminderEnabled = true,
+            remindEvaluate = true
+        )
+        val activities = listOf(activity.copy(id = "a3", date = "2026-12-21"), activity.copy(id = "a2"), activity)
+        val fallback = ScheduleLogic.upcomingCampusActivityReminderEvents(now, activities)
+        assertEquals(listOf("a1", "a2"), fallback.map { it.activity.id })
+        assertTrue(fallback.all { it.stage == CampusActivityReminderStage.BEFORE_START && it.triggerAt == LocalDateTime.parse("2026-12-20T14:30") })
+        assertEquals(listOf("a1"), ScheduleLogic.upcomingCampusActivityReminderEvents(now, activities, maxCount = 1).map { it.activity.id })
+    }
+
     private fun session(
         id: String = "s",
         day: Int = 1,
@@ -63,6 +105,133 @@ class ScheduleLogicTest {
         assertTrue(ScheduleLogic.parseWeeks("8-3", 20).isFailure)
         assertTrue(ScheduleLogic.parseWeeks("1-21", 20).isFailure)
         assertTrue(ScheduleLogic.parseWeeks("", 20).isFailure)
+    }
+
+    @Test
+    fun weekRange_returnsValidationFailuresForOversizedNumbersAndMissingWeeks() {
+        for (input in listOf("2147483648", "1-2147483648", "2147483648-2147483649")) {
+            assertTrue(input, ScheduleLogic.parseWeeks(input, 20).isFailure)
+        }
+        val separatorOnly = ScheduleLogic.parseWeeks("， 、；", 20)
+        assertTrue(separatorOnly.exceptionOrNull()?.message.orEmpty().contains("请填写上课周次"))
+    }
+
+    @Test
+    fun bellSchedule_rejectsOutOfOrderAndOverlappingPeriodsButAllowsTouchingTimes() {
+        val first = PeriodTime(1, "10:00", "10:45")
+        for (secondStart in listOf("09:00", "10:40")) {
+            val failure = assertThrows(IllegalArgumentException::class.java) {
+                ScheduleLogic.validatePeriodTimes(listOf(first, PeriodTime(2, secondStart, "11:00")))
+            }
+            assertTrue(failure.message.orEmpty().contains("第 2 节"))
+        }
+        ScheduleLogic.validatePeriodTimes(listOf(first, PeriodTime(2, "10:45", "11:30")))
+    }
+
+    @Test
+    fun weekRange_handlesBoundaryNumbersDuplicatesFullWidthDashesAndZeroTotalWeeks() {
+        assertEquals(
+            listOf(1, 2, 3, 4, 6),
+            ScheduleLogic.parseWeeks(" 1 至 3 , 2 ～ 4 \r\n 6—6 ", 20).getOrThrow()
+        )
+        for (invalid in listOf("0", "0-5", "1--3", "-1", "99999999999999999999")) {
+            assertTrue(invalid, ScheduleLogic.parseWeeks(invalid, 20).isFailure)
+        }
+        assertTrue(ScheduleLogic.parseWeeks("1", 0).isFailure)
+    }
+
+    @Test
+    fun bellSchedule_rejectsEmptyOverflowEqualStartEndAndInvalidFormat() {
+        assertThrows(IllegalArgumentException::class.java) {
+            ScheduleLogic.validatePeriodTimes(emptyList())
+        }
+        val periods21 = (0 until 21).map { idx ->
+            val start = LocalTime.MIDNIGHT.plusMinutes(idx * 30L)
+            val end = start.plusMinutes(30)
+            PeriodTime(idx + 1, start.toString().take(5), end.toString().take(5))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ScheduleLogic.validatePeriodTimes(periods21)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ScheduleLogic.validatePeriodTimes(listOf(PeriodTime(1, "08:00", "08:00")))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            ScheduleLogic.validatePeriodTimes(listOf(PeriodTime(1, "09:00", "08:00")))
+        }
+        val badStart = assertThrows(IllegalArgumentException::class.java) {
+            ScheduleLogic.validatePeriodTimes(listOf(PeriodTime(1, "8:00", "08:45")))
+        }
+        assertTrue(badStart.message.orEmpty().contains("第 1 节开始时间"))
+
+        val badEnd = assertThrows(IllegalArgumentException::class.java) {
+            ScheduleLogic.validatePeriodTimes(listOf(PeriodTime(1, "08:00", "25:00")))
+        }
+        assertTrue(badEnd.message.orEmpty().contains("第 1 节结束时间"))
+
+        ScheduleLogic.validatePeriodTimes(listOf(PeriodTime(1, " 08:00 ", " 08:45 ")))
+        ScheduleLogic.validatePeriodTimes(listOf(PeriodTime(1, "00:00", "00:45")))
+        ScheduleLogic.validatePeriodTimes(periods21.take(20))
+    }
+
+    @Test
+    fun suggestNextPeriodTime_staysMonotonicNearMidnightAndReturnsNullAtEndOfDay() {
+        assertEquals(
+            PeriodTime(2, "20:35", "21:20"),
+            ScheduleLogic.suggestNextPeriodTime(listOf(PeriodTime(1, "19:40", "20:25")))
+        )
+        for (endTime in listOf("23:05", "23:45", "23:50", "23:57:30", "23:58")) {
+            val prev = PeriodTime(1, "22:20", endTime)
+            val suggested = ScheduleLogic.suggestNextPeriodTime(listOf(prev))
+            assertTrue("endTime=$endTime 应生成有效下一节", suggested != null)
+            ScheduleLogic.validatePeriodTimes(listOf(prev, suggested!!))
+        }
+        assertNull(ScheduleLogic.suggestNextPeriodTime(listOf(PeriodTime(1, "23:10", "23:58:30"))))
+        assertNull(ScheduleLogic.suggestNextPeriodTime(listOf(PeriodTime(1, "23:10", "23:59"))))
+        val periods20 = (0 until 20).map { idx ->
+            val start = LocalTime.MIDNIGHT.plusMinutes(idx * 30L)
+            val end = start.plusMinutes(30)
+            PeriodTime(idx + 1, start.toString().take(5), end.toString().take(5))
+        }
+        assertNull(ScheduleLogic.suggestNextPeriodTime(periods20))
+    }
+
+    @Test
+    fun planForDate_skipsZeroDurationSessionFromLegacyBellScheduleAcrossRemindersAndWidget() {
+        val periods = listOf(
+            PeriodTime(1, "08:00", "08:45"),
+            PeriodTime(2, "07:15", "08:00"),
+            PeriodTime(3, "10:00", "10:45")
+        )
+        val course = CourseEntity("c1", "高等数学")
+        val zeroDur = session("s-zero", day = 1, start = 1, end = 2, weeks = listOf(1), courseId = "c1")
+        val valid = session("s-valid", day = 1, start = 3, end = 3, weeks = listOf(1), courseId = "c1")
+        val settings = SemesterSettings("2026-09-14", totalWeeks = 1, periods = periods)
+        val day = LocalDate.of(2026, 9, 14)
+
+        assertEquals(
+            listOf("s-valid"),
+            ScheduleLogic.planForDate(day, listOf(course), listOf(zeroDur, valid), settings).occurrences.map { it.session.id }
+        )
+        assertEquals(
+            listOf("s-valid"),
+            ScheduleLogic.upcomingReminderEvents(
+                LocalDateTime.of(day, LocalTime.of(7, 30)),
+                listOf(course),
+                listOf(zeroDur, valid),
+                settings,
+                minutesBefore = 15
+            ).map { it.session.id }
+        )
+        assertEquals(
+            LocalDateTime.of(day, LocalTime.of(10, 0)),
+            ScheduleLogic.nextWidgetRefreshAt(
+                LocalDateTime.of(day, LocalTime.of(7, 30)),
+                listOf(course),
+                listOf(zeroDur, valid),
+                settings
+            )
+        )
     }
 
     @Test
@@ -331,6 +500,28 @@ class ScheduleLogicTest {
         assertEquals(2, placed["s3"]!!.columnCount)
         assertEquals(0, placed["s4"]!!.columnIndex)
         assertEquals(1, placed["s4"]!!.columnCount)
+    }
+
+    @Test
+    fun assignOverlapColumns_countsSharedEndPeriodAndReusesColumnAfterIt() {
+        fun occurrence(id: String, start: Int, end: Int) = ClassOccurrence(
+            course = CourseEntity(id, id),
+            session = session(id = id, start = start, end = end, courseId = id),
+            start = LocalTime.of(7 + start, 0),
+            end = LocalTime.of(7 + end, 45)
+        )
+
+        val classes = listOf(
+            occurrence("A", 1, 3),
+            occurrence("B", 2, 4),
+            occurrence("C", 3, 5),
+            occurrence("D", 4, 6)
+        )
+
+        val placed = ScheduleLogic.assignOverlapColumns(classes)
+        assertEquals(placed, ScheduleLogic.assignOverlapColumns(classes.reversed()))
+        assertEquals(listOf(0, 1, 2, 0), placed.map { it.columnIndex })
+        assertEquals(listOf(3, 3, 3, 3), placed.map { it.columnCount })
     }
 
     @Test

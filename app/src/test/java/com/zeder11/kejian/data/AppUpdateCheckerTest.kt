@@ -8,6 +8,12 @@ import org.junit.Test
 
 class AppUpdateCheckerTest {
     @Test
+    fun updatesAreEnabledOnlyForBuildsWithoutTheEcardKey() {
+        assertTrue(AppUpdateChecker.isEnabledForBuild(hasEcardKey = false))
+        assertFalse(AppUpdateChecker.isEnabledForBuild(hasEcardKey = true))
+    }
+
+    @Test
     fun comparesNumericSegmentsAndFillsMissingSegmentsWithZero() {
         assertTrue(AppUpdateChecker.isNewerVersion("0.7.5", "0.7.4"))
         assertTrue(AppUpdateChecker.isNewerVersion("0.6.2.1", "0.6.2"))

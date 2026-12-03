@@ -16,6 +16,46 @@ class SitPortalParserTest {
     private val settings = SemesterSettings(firstWeekMonday = "2026-09-07", totalWeeks = 20)
 
     @Test
+    fun legitimateZeroAmountBillsAreIgnoredWithoutDowngradingAnOtherwiseCompleteList() {
+        fun parseWithBills(items: String) = SitPortalParser.parseEcardSyncJson(
+            """
+            {
+              "account": {"balance": 555},
+              "billsCurrent": {"list": [$items]},
+              "sections": {"currentBills": "COMPLETE"}
+            }
+            """.trimIndent()
+        ).getOrThrow()
+
+        val zero = """{"amount": "0.00", "paytime": "20261118113000"}"""
+        val paid = """{"amount": -2.5, "paytime": "20261118113200"}"""
+        val recognized = parseWithBills("$zero,$paid")
+        assertEquals(EcardFetchStatus.COMPLETE, recognized.sections.currentBills)
+        assertEquals(2.50, recognized.records.single().amount, 0.001)
+        assertEquals(EcardFetchStatus.COMPLETE, parseWithBills(zero).sections.currentBills)
+        assertTrue(parseWithBills(zero).records.isEmpty())
+
+        val invalid = """{"amount": "NaN", "paytime": "20261118113100"}"""
+        val incomplete = parseWithBills("$zero,$paid,$invalid")
+        assertEquals(EcardFetchStatus.PARTIAL, incomplete.sections.currentBills)
+        assertEquals(1, incomplete.records.size)
+    }
+
+    @Test
+    fun negativeEcardNumbersStayNegativeFromTheApiAndDom() {
+        val api = SitPortalParser.parseEcardSyncJson(
+            """{"account":{"balance":-150},"elecRoom":{"retcode":"0","data":{"restElecDegree":"-15.0 度"}}}"""
+        ).getOrThrow()
+        assertEquals(-1.50, api.balanceYuan!!, 0.001)
+        assertEquals(-15.0, api.electricityRemainingKwh!!, 0.001)
+        val dom = SitPortalParser.parseEcardSyncJson(
+            """{"dom":{"domBalanceText":"￥ -2.5","domElecDegree":"-15.0 度"}}"""
+        ).getOrThrow()
+        assertEquals(-2.50, dom.balanceYuan!!, 0.001)
+        assertEquals(-15.0, dom.electricityRemainingKwh!!, 0.001)
+    }
+
+    @Test
     fun parseZhengfangWeeksAndPeriods_handleStandardOddEvenAndMixedRanges() {
         val standard = SitPortalParser.parseZhengfangWeeks("1-16周", 20)!!
         assertEquals(WeekType.ALL, standard.first)
@@ -85,6 +125,127 @@ class SitPortalParserTest {
         val labSession = parsed.sessions.first { it.courseId == physicsLab.id }
         assertEquals(3, labSession.weekday)
         assertEquals(WeekType.EVEN, labSession.weekType)
+    }
+
+    @Test
+    fun zhengfangCourseMetadataUsesPreferredFieldsAndAliasesInBothLists() {
+        val rows = """
+            {"kcmc":"优先字段", "xqj":"1", "jcs":"1-2", "zcd":"1-16周",
+             "kch":" 0001 ", "kch_id":"unused", "kcbh":"unused", "jxbmc":" 教学一班 ", "jxb":"unused", "jxb_id":" sec-1 "},
+            {"kcmc":"第一兜底", "xqj":"2", "jcs":"1-2", "zcd":"1-16周",
+             "kch":" ", "kch_id":" M002 ", "kcbh":"unused", "jxbmc":" ", "jxb":" 教学二班 ", "jxb_id":"sec-2"},
+            {"kcmc":"末级兜底", "xqj":"3", "jcs":"1-2", "zcd":"1-16周",
+             "kch":null, "kcbh":" M003 ", "jxbmc":" 教学三班 "},
+            {"kcmc":"仅有内部标识", "xqj":"4", "jcs":"1-2", "zcd":"1-16周", "jxb_id":"sec-4"}
+        """.trimIndent()
+        for (listName in listOf("kbList", "sjkList")) {
+            val parsed = SitPortalParser.parseZhengfangScheduleJson("""{"$listName": [$rows]}""", settings).getOrThrow()
+            val courses = (parsed.courses + parsed.onlineCandidates).associateBy { it.name }
+            assertEquals(4, courses.size)
+            assertEquals("0001", courses.getValue("优先字段").courseCode)
+            assertEquals("教学一班", courses.getValue("优先字段").teachingClass)
+            assertEquals("sec-1", courses.getValue("优先字段").portalSectionId)
+            assertEquals("M002", courses.getValue("第一兜底").courseCode)
+            assertEquals("教学二班", courses.getValue("第一兜底").teachingClass)
+            assertEquals("sec-2", courses.getValue("第一兜底").portalSectionId)
+            assertEquals("M003", courses.getValue("末级兜底").courseCode)
+            assertEquals("教学三班", courses.getValue("末级兜底").teachingClass)
+            assertNull(courses.getValue("末级兜底").portalSectionId)
+            assertEquals("", courses.getValue("仅有内部标识").courseCode)
+            assertEquals("", courses.getValue("仅有内部标识").teachingClass)
+            assertEquals("sec-4", courses.getValue("仅有内部标识").portalSectionId)
+            val expectedKind = if (listName == "kbList") CourseKind.SCHEDULED else CourseKind.ONLINE
+            assertTrue(courses.values.all { it.kind == expectedKind })
+        }
+    }
+
+    @Test
+    fun zhengfangDuplicateRowsFillMissingMetadataWithoutMergingDifferentSectionIds() {
+        val rawJson = """
+            {
+              "kbList": [
+                {"kcmc":"固定课程", "jxb_id":"regular", "xqj":"1", "jcs":"1-2", "zcd":"1-16周"},
+                {"kcmc":"固定课程", "jxb_id":"regular", "xqj":"2", "jcs":"1-2", "zcd":"1-16周", "kch":"S001"},
+                {"kcmc":"示例尔雅", "jxb_id":"online", "zcd":"1-16周", "kch":"O001"},
+                {"kcmc":"示例尔雅", "jxb_id":"online", "zcd":"1-16周", "jxb":"合班"}
+              ],
+              "sjkList": [
+                {"kcmc":"固定课程", "jxb_id":"regular", "jxbmc":"固定课程班"},
+                {"kcmc":"固定课程", "jxb_id":"practice", "jxbmc":"实践课程班"}
+              ]
+            }
+        """.trimIndent()
+        val parsed = SitPortalParser.parseZhengfangScheduleJson(rawJson, settings).getOrThrow()
+        val regular = parsed.courses.single()
+        assertEquals("S001", regular.courseCode)
+        assertEquals("固定课程班", regular.teachingClass)
+        assertEquals(listOf(regular.id, regular.id), parsed.sessions.map { it.courseId })
+        val online = parsed.onlineCandidates.associateBy { it.portalSectionId }
+        assertEquals(setOf("online", "practice"), online.keys)
+        assertEquals("O001", online.getValue("online").courseCode)
+        assertEquals("合班", online.getValue("online").teachingClass)
+        assertEquals("实践课程班", online.getValue("practice").teachingClass)
+    }
+
+    @Test
+    fun replacingPortalScheduleUpdatesNonblankCourseMetadataAndKeepsLocalFields() {
+        val regular = CourseEntity(
+            id = "local-course", name = "固定课程", teacher = "教师", location = "A101", colorIndex = 4,
+            note = "本地备注", portalSectionId = "regular", teachingClass = "原班"
+        )
+        val online = CourseEntity(
+            id = "local-online", name = "网课", kind = CourseKind.ONLINE, portalSectionId = "online",
+            courseCode = "O001", teachingClass = "网课原班", lastCheckedWeek = 6, completedTasks = 5
+        )
+        val localSession = SessionEntity("local-slot", regular.id, 1, 1, 2, weeks = listOf(1))
+        val incomingRegular = regular.copy(
+            id = "server-course", teacher = "", location = "", colorIndex = 0, note = "",
+            courseCode = "S001", teachingClass = " "
+        )
+        val incomingOnline = online.copy(
+            id = "server-online", courseCode = "", teachingClass = "网课新班", lastCheckedWeek = 0, completedTasks = 0
+        )
+        val parsed = ParsedPortalSchedule(
+            courses = listOf(incomingRegular),
+            sessions = listOf(localSession.copy(id = "server-slot", courseId = incomingRegular.id)),
+            onlineCandidates = listOf(incomingOnline)
+        )
+
+        val diff = SitPortalParser.diffPortalSchedule(parsed, listOf(regular, online), listOf(localSession))
+        assertEquals(listOf(incomingRegular.id, incomingOnline.id), diff.updatedCourses.map { it.id })
+        val merged = SitPortalParser.mergePortalScheduleForReplace(
+            parsed, listOf(regular, online), listOf(localSession), includeOnlineCandidates = true
+        )
+        assertEquals(regular.copy(courseCode = "S001"), merged.scheduledCourses.single())
+        assertEquals(online.copy(teachingClass = "网课新班"), merged.onlineCourses.single())
+        assertEquals(listOf(localSession), merged.sessions)
+    }
+
+    @Test
+    fun appendingPortalScheduleCanSaveOnlyCourseMetadata() {
+        val local = CourseEntity(
+            id = "local-course", name = "固定课程", colorIndex = 4, note = "本地课前准备",
+            portalSectionId = "section", courseCode = "OLD", teachingClass = "本地班"
+        )
+        val session = SessionEntity("s1", local.id, 1, 1, 2, weeks = listOf(1))
+        val incoming = local.copy(id = "incoming", courseCode = "C001", teachingClass = "", note = "")
+        val parsed = ParsedPortalSchedule(
+            courses = listOf(incoming),
+            sessions = listOf(session.copy(id = "incoming-s1", courseId = incoming.id))
+        )
+
+        val plan = SitPortalParser.mergePortalScheduleForAppend(parsed, listOf(local), listOf(session), includeOnline = false)
+        assertEquals(listOf(local.copy(courseCode = "C001")), plan.courses)
+        assertTrue(plan.sessions.isEmpty())
+        assertEquals(1, plan.itemCount)
+        val retry = SitPortalParser.mergePortalScheduleForAppend(parsed, plan.courses, listOf(session), includeOnline = false)
+        assertTrue(retry.courses.isEmpty())
+        assertEquals(0, retry.itemCount)
+
+        val localOnline = local.copy(id = "local-online", portalSectionId = "online", kind = CourseKind.ONLINE, completedTasks = 7)
+        val incomingOnline = localOnline.copy(id = "server-online", courseCode = "", teachingClass = "线上新班", completedTasks = 0)
+        val updatedOnline = SitPortalParser.mergeOnlineCourseCandidates(listOf(incomingOnline), listOf(localOnline)).single()
+        assertEquals(localOnline.copy(teachingClass = "线上新班"), updatedOnline)
     }
 
     @Test
@@ -401,7 +562,7 @@ class SitPortalParserTest {
     fun parseEcardSyncJson_preservesSameMinuteBillsWithTxIdOrSecondLevelTimestamps() {
         val rawJson = """
             {
-              "account": {"retcode": "0", "data": {"stuempno": "2025000001", "balance": "50.00"}},
+              "account": {"retcode": "0", "data": {"stuempno": "2510724109", "balance": "50.00"}},
               "billsCurrent": {
                 "retcode": "0",
                 "data": {

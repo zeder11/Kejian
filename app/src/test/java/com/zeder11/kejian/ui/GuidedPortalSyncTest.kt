@@ -811,7 +811,7 @@ class GuidedPortalSyncTest {
                 incomingAuthToken = ""
             )
         )
-        val ecardJs = com.zeder11.kejian.sit.SitJsScripts.fetchEcardDataAsync(silent = false, reportError = true)
+        val ecardJs = com.zeder11.kejian.sit.SitJsScripts.fetchEcardDataAsync()
         assertTrue(ecardJs.contains("ECARD_AUTH_EXPIRED:"))
         assertTrue(ecardJs.contains("hasAuthDeniedDom"))
         assertTrue(ecardJs.contains("isAuthFailureJson"))

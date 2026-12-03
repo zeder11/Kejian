@@ -10,6 +10,48 @@ import org.junit.Test
 
 class LegacyEcardSessionTest {
     @Test
+    fun replacingAccountInOneSessionUpdateClearsTheOldBindingAndInvalidatesOldEpochs() {
+        val oldSession = EcardSessionCache(
+            accessToken = "old-fixture",
+            studentId = "2000000001",
+            boundRoomJson = """{"roomid":"old"}""",
+            boundRoomName = "测试旧宿舍",
+            roomStudentId = "2000000001",
+            sessionEpoch = 7L,
+            roomEpoch = 3L,
+            autoSyncPaused = true
+        )
+        val cleared = SettingsStore.computeUpdatedEcardSession(
+            current = oldSession,
+            studentId = "2000000002",
+            preserveRoomBinding = true,
+            resetAccount = true
+        )
+        assertTrue(cleared.accessToken.isEmpty())
+        assertTrue(cleared.boundRoomJson.isEmpty())
+        assertTrue(cleared.boundRoomName.isEmpty())
+        assertTrue(cleared.roomStudentId.isEmpty())
+        assertTrue(cleared.autoSyncPaused)
+        assertTrue(cleared.sessionEpoch > oldSession.sessionEpoch)
+        assertTrue(cleared.roomEpoch > oldSession.roomEpoch)
+
+        val replaced = SettingsStore.computeUpdatedEcardSession(
+            current = oldSession,
+            accessToken = "new-fixture",
+            studentId = "2000000002",
+            boundRoomJson = """{"roomid":"new"}""",
+            boundRoomName = "测试新宿舍",
+            autoSyncPaused = false,
+            resetAccount = true
+        )
+        assertEquals("new-fixture", replaced.accessToken)
+        assertEquals("2000000002", replaced.studentId)
+        assertEquals("2000000002", replaced.roomStudentId)
+        assertEquals("测试新宿舍", replaced.boundRoomName)
+        assertFalse(replaced.autoSyncPaused)
+    }
+
+    @Test
     fun restoredOldSettingsKeepScheduleButDiscardSession() = runTest {
         val firstMonday = stringPreferencesKey("first_monday")
         val oldToken = stringPreferencesKey("ecard_access_token")
@@ -33,7 +75,7 @@ class LegacyEcardSessionTest {
             accessToken = "tok-a",
             boundRoomJson = """{"elcsysid":"1"}""",
             boundRoomName = "3号楼402",
-            studentId = "2025000001",
+            studentId = "2510724109",
             sessionEpoch = 3L
         )
 
@@ -42,11 +84,11 @@ class LegacyEcardSessionTest {
             current = base,
             accessToken = "tok-a-renewed",
             preserveRoomBinding = true,
-            studentId = "2025000001"
+            studentId = "2510724109"
         )
         assertEquals("""{"elcsysid":"1"}""", sameOwner.boundRoomJson)
         assertEquals("3号楼402", sameOwner.boundRoomName)
-        assertEquals("2025000001", sameOwner.studentId)
+        assertEquals("2510724109", sameOwner.studentId)
         assertEquals(4L, sameOwner.sessionEpoch)
 
         // 2. Unknown-owner replacement (studentId = null) EVEN WITH preserveRoomBinding=true drops studentId AND dorm binding.
@@ -90,12 +132,12 @@ class LegacyEcardSessionTest {
         val backfill = SettingsStore.computeUpdatedEcardSession(
             current = base.copy(studentId = ""),
             preserveRoomBinding = true,
-            studentId = "2025000001"
+            studentId = "2510724109"
         )
         assertEquals("tok-a", backfill.accessToken)
-        assertEquals("2025000001", backfill.studentId)
+        assertEquals("2510724109", backfill.studentId)
         assertEquals("""{"elcsysid":"1"}""", backfill.boundRoomJson)
-        assertEquals("2025000001", backfill.roomStudentId)
+        assertEquals("2510724109", backfill.roomStudentId)
         assertEquals(3L, backfill.sessionEpoch)
     }
 
@@ -107,7 +149,7 @@ class LegacyEcardSessionTest {
             boundRoomName = "3号楼402",
             studentId = "",
             sessionEpoch = 5L,
-            roomStudentId = "2025000001",
+            roomStudentId = "2510724109",
             roomEpoch = 2L
         )
 
@@ -116,11 +158,11 @@ class LegacyEcardSessionTest {
             current = post401SameAccount,
             accessToken = "tok-a-2",
             preserveRoomBinding = true,
-            studentId = "2025000001"
+            studentId = "2510724109"
         )
         assertEquals("""{"elcsysid":"1"}""", sameStudentRelogin.boundRoomJson)
         assertEquals("3号楼402", sameStudentRelogin.boundRoomName)
-        assertEquals("2025000001", sameStudentRelogin.roomStudentId)
+        assertEquals("2510724109", sameStudentRelogin.roomStudentId)
         assertEquals(6L, sameStudentRelogin.sessionEpoch)
         assertEquals(2L, sameStudentRelogin.roomEpoch)
 
@@ -153,11 +195,11 @@ class LegacyEcardSessionTest {
             boundRoomJson = """{"elcsysid":"2"}""",
             boundRoomName = "5号楼108",
             preserveRoomBinding = true,
-            studentId = "2025000001"
+            studentId = "2510724109"
         )
         assertEquals("""{"elcsysid":"2"}""", switchedDorm.boundRoomJson)
         assertEquals("5号楼108", switchedDorm.boundRoomName)
-        assertEquals("2025000001", switchedDorm.roomStudentId)
+        assertEquals("2510724109", switchedDorm.roomStudentId)
         assertEquals(6L, switchedDorm.sessionEpoch)
         assertEquals(3L, switchedDorm.roomEpoch)
     }

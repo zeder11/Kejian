@@ -51,12 +51,12 @@ class EcardFailureTest {
         val expired403 = SitEcardDirectClient.classifyResponseFailure(
             baseFailure = EcardFailure(EcardErrorCategory.FORBIDDEN, httpStatus = 403),
             endpoint = "/miniprogram/accountinfo",
-            bodyText = """{"retcode":"403","retmsg":"token已过期，请重新登录 eyJabc.def.ghi 学号2025000001"}""",
+            bodyText = """{"retcode":"403","retmsg":"token已过期，请重新登录 eyJabc.def.ghi 学号2510724109"}""",
             hadCookie = true
         )
         assertEquals(EcardErrorCategory.AUTH_EXPIRED, expired403.errorCategory)
         assertTrue(expired403.serverMessage?.contains("eyJ") == false)
-        assertTrue(expired403.serverMessage?.contains("2025000001") == false)
+        assertTrue(expired403.serverMessage?.contains("2510724109") == false)
 
         val opaque403 = SitEcardDirectClient.classifyResponseFailure(
             baseFailure = EcardFailure(EcardErrorCategory.FORBIDDEN, httpStatus = 403),
@@ -291,7 +291,7 @@ class EcardFailureTest {
         assertEquals(EcardFetchStatus.COMPLETE, parsed.sections.electricity)
 
         val merged = CampusLogic.mergeEcardSyncProfile(
-            current = CampusProfile(studentId = "2025000001", cardBalance = 57.5, cardLastUpdated = "2026-11-23T13:10"),
+            current = CampusProfile(studentId = "2510724109", cardBalance = 57.5, cardLastUpdated = "2026-11-23T13:10"),
             cleanStudentId = parsed.studentId.orEmpty(),
             nextBalance = parsed.balanceYuan,
             uniqueNewRecordCount = parsed.records.size,
@@ -313,7 +313,7 @@ class EcardFailureTest {
         val baseSession = EcardSessionCache(accessToken = "old-jwt")
         suspend fun fakeExecutor(path: String, body: String, token: String): String = when (path) {
             "/miniprogram/accountinfo" ->
-                if (token == "fresh-jwt") """{"retcode":"0","data":{"balance":6850,"stuempno":"2025000001"}}"""
+                if (token == "fresh-jwt") """{"retcode":"0","data":{"balance":6850,"stuempno":"2510724109"}}"""
                 else throw SitEcardDirectClient.RequestFailed(
                     EcardFailure(EcardErrorCategory.FORBIDDEN, 403, endpoint = path, serverMessage = "No message available")
                 )
@@ -380,7 +380,7 @@ class EcardFailureTest {
             elecStatus: Int? = 200
         ): String = when (path) {
             "/miniprogram/accountinfo" ->
-                if (accountStatus == 200) """{"retcode":"0","data":{"balance":6850,"stuempno":"2025000001"}}"""
+                if (accountStatus == 200) """{"retcode":"0","data":{"balance":6850,"stuempno":"2510724109"}}"""
                 else throw SitEcardDirectClient.RequestFailed(
                     EcardFailure(EcardErrorCategory.FORBIDDEN, accountStatus, endpoint = path, serverMessage = "No message available", hadCookie = true)
                 )
@@ -410,11 +410,11 @@ class EcardFailureTest {
             accessToken = "old-jwt",
             boundRoomJson = """{"elcsysid":"1"}""",
             boundRoomName = "3号楼402",
-            studentId = "2025000001"
+            studentId = "2510724109"
         )
         val unknownSession = knownSession.copy(studentId = "")
         val retryNetworkError = EcardFailure(EcardErrorCategory.NETWORK, serverMessage = "timeout")
-        var mintedStudentId = "2025000001"
+        var mintedStudentId = "2510724109"
         fun sameAccountPredicate(initial: EcardSessionCache): Boolean {
             val beforeId = initial.studentId.trim()
             return beforeId.isNotBlank() && beforeId == mintedStudentId
@@ -435,7 +435,7 @@ class EcardFailureTest {
                     EcardDirectFetchResult.Failed(retryNetworkError)
                 }
             },
-            mintFreshToken = { mintedStudentId = "2025000001"; "fresh-jwt" },
+            mintFreshToken = { mintedStudentId = "2510724109"; "fresh-jwt" },
             canMergeInitialWithRetry = ::sameAccountPredicate
         )!!
         assertEquals("fresh-jwt", tok1)
@@ -458,14 +458,14 @@ class EcardFailureTest {
                     else runSampleFetcher(p, b, accountStatus = 200, billsCurrentStatus = 500, elecStatus = 500)
                 }
             },
-            mintFreshToken = { mintedStudentId = "2025000001"; "fresh-jwt" },
+            mintFreshToken = { mintedStudentId = "2510724109"; "fresh-jwt" },
             canMergeInitialWithRetry = ::sameAccountPredicate
         )!!
         val mergedSections = res2 as EcardDirectFetchResult.Success
         assertTrue(mergedSections.diagnostics.isEmpty())
         val mergedParsed = SitPortalParser.parseEcardSyncJson(mergedSections.aggregatedJson).getOrThrow()
         assertEquals(68.50, mergedParsed.balanceYuan!!, 0.001)
-        assertEquals("2025000001", mergedParsed.studentId)
+        assertEquals("2510724109", mergedParsed.studentId)
         assertEquals(1, mergedParsed.records.size)
         assertEquals(42.5, mergedParsed.electricityRemainingKwh!!, 0.001)
         assertEquals(EcardFetchStatus.COMPLETE, mergedParsed.sections.currentBills)
@@ -487,7 +487,7 @@ class EcardFailureTest {
                     EcardDirectFetchResult.Failed(retryNetworkError)
                 }
             },
-            mintFreshToken = { mintedStudentId = "2025000001"; "fresh-jwt" },
+            mintFreshToken = { mintedStudentId = "2510724109"; "fresh-jwt" },
             canMergeInitialWithRetry = ::sameAccountPredicate
         )!!
         assertEquals(EcardDirectFetchResult.Failed(retryNetworkError), res3)
@@ -541,7 +541,7 @@ class EcardFailureTest {
                 currentSession = activeSession,
                 expectedAccessToken = "tok-a",
                 expectedSessionEpoch = 4L,
-                incomingStudentId = "2025000001"
+                incomingStudentId = "2510724109"
             )
         )
         // Even if incoming studentId is blank (e.g. accountinfo 403 bills), old token is still rejected
@@ -559,7 +559,7 @@ class EcardFailureTest {
                 currentSession = EcardSessionCache(accessToken = "", studentId = "", sessionEpoch = 6L),
                 expectedAccessToken = "tok-a",
                 expectedSessionEpoch = 4L,
-                incomingStudentId = "2025000001"
+                incomingStudentId = "2510724109"
             )
         )
         // Re-login with bumped epoch rejects pre-logout in-flight sync even if token string matched
@@ -579,9 +579,9 @@ class EcardFailureTest {
             accessToken = "tok-a",
             boundRoomJson = """{"elcsysid":"2"}""",
             boundRoomName = "5号楼108",
-            studentId = "2025000001",
+            studentId = "2510724109",
             sessionEpoch = 4L,
-            roomStudentId = "2025000001",
+            roomStudentId = "2510724109",
             roomEpoch = 2L
         )
         // WebView (expectedAccessToken == null) with matching epoch allows switching to another student inside WebView
@@ -599,7 +599,7 @@ class EcardFailureTest {
                 currentSession = current.copy(sessionEpoch = 5L),
                 expectedAccessToken = null,
                 expectedSessionEpoch = 4L,
-                incomingStudentId = "2025000001"
+                incomingStudentId = "2510724109"
             )
         )
         // Dorm switch rejects stale roomEpoch / boundRoomJson while preserving same-room writes

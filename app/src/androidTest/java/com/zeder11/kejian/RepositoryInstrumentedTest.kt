@@ -235,7 +235,8 @@ class RepositoryInstrumentedTest {
                     KeJianDatabase.MIGRATION_5_6,
                     KeJianDatabase.MIGRATION_6_7,
                     KeJianDatabase.MIGRATION_7_8,
-                    KeJianDatabase.MIGRATION_8_9
+                    KeJianDatabase.MIGRATION_8_9,
+                    KeJianDatabase.MIGRATION_9_10
                 )
                 .build()
             try {
@@ -259,6 +260,14 @@ class RepositoryInstrumentedTest {
                 assertEquals(1, dao.getGradesOnce().size)
                 assertEquals(1, dao.getCardRecordsOnce().size)
                 assertEquals(1, dao.getElectricityReadingsOnce().size)
+
+                val migratedCourse = courses.single()
+                assertEquals("", migratedCourse.courseCode)
+                assertEquals("", migratedCourse.teachingClass)
+                val withMetadata = migratedCourse.copy(courseCode = "000105", teachingClass = "信号教学班")
+                dao.upsertCourse(withMetadata)
+                assertEquals(withMetadata, dao.getCoursesOnce().single())
+                assertEquals(sessions, dao.getSessionsOnce())
             } finally {
                 migratedDb.close()
             }
@@ -309,7 +318,8 @@ class RepositoryInstrumentedTest {
                     KeJianDatabase.MIGRATION_5_6,
                     KeJianDatabase.MIGRATION_6_7,
                     KeJianDatabase.MIGRATION_7_8,
-                    KeJianDatabase.MIGRATION_8_9
+                    KeJianDatabase.MIGRATION_8_9,
+                    KeJianDatabase.MIGRATION_9_10
                 )
                 .build()
             try {
@@ -525,7 +535,8 @@ class RepositoryInstrumentedTest {
                     KeJianDatabase.MIGRATION_5_6,
                     KeJianDatabase.MIGRATION_6_7,
                     KeJianDatabase.MIGRATION_7_8,
-                    KeJianDatabase.MIGRATION_8_9
+                    KeJianDatabase.MIGRATION_8_9,
+                    KeJianDatabase.MIGRATION_9_10
                 )
                 .build()
             try {
@@ -606,7 +617,8 @@ class RepositoryInstrumentedTest {
                     KeJianDatabase.MIGRATION_5_6,
                     KeJianDatabase.MIGRATION_6_7,
                     KeJianDatabase.MIGRATION_7_8,
-                    KeJianDatabase.MIGRATION_8_9
+                    KeJianDatabase.MIGRATION_8_9,
+                    KeJianDatabase.MIGRATION_9_10
                 )
                 .build()
             try {
@@ -787,7 +799,8 @@ class RepositoryInstrumentedTest {
                     KeJianDatabase.MIGRATION_5_6,
                     KeJianDatabase.MIGRATION_6_7,
                     KeJianDatabase.MIGRATION_7_8,
-                    KeJianDatabase.MIGRATION_8_9
+                    KeJianDatabase.MIGRATION_8_9,
+                    KeJianDatabase.MIGRATION_9_10
                 )
                 .build()
             try {
@@ -834,7 +847,7 @@ class RepositoryInstrumentedTest {
                     settings = SemesterSettings("2026-09-14", 20),
                     courses = listOf(CourseEntity(id = "b-c1", name = "恢复课")),
                     sessions = listOf(SessionEntity(id = "b-s1", courseId = "b-c1", weekday = 3, startPeriod = 1, endPeriod = 2, weeks = listOf(1))),
-                    campusProfile = CampusProfile(studentId = "2025000001", cardBalance = 88.8),
+                    campusProfile = CampusProfile(studentId = "2510724109", cardBalance = 88.8),
                     archivedSemesters = emptyList()
                 )
                 assertTrue(repo.restoreBackup(v5Backup).isSuccess)
@@ -1033,23 +1046,23 @@ class RepositoryInstrumentedTest {
         val originalProfile = app.repository.currentCampusProfile()
         try {
             app.repository.clearEcardPaySession()
-            app.repository.saveCampusProfile(CampusProfile(studentId = "2025000001", cardBalance = 50.0))
+            app.repository.saveCampusProfile(CampusProfile(studentId = "2510724109", cardBalance = 50.0))
             app.repository.saveEcardSession(
                 accessToken = "tok-a",
                 boundRoomJson = """{"elcsysid":"1"}""",
                 boundRoomName = "3号楼402",
                 preserveRoomBinding = false,
-                studentId = "2025000001"
+                studentId = "2510724109"
             )
             // Confirmed same-owner token renewal inherits room binding cleanly
             app.repository.saveEcardSession(
                 accessToken = "tok-a-renewed",
                 preserveRoomBinding = true,
-                studentId = "2025000001"
+                studentId = "2510724109"
             )
             var current = app.repository.readEcardSession()
             assertEquals("tok-a-renewed", current.accessToken)
-            assertEquals("2025000001", current.studentId)
+            assertEquals("2510724109", current.studentId)
             assertEquals("""{"elcsysid":"1"}""", current.boundRoomJson)
 
             // Unknown-owner replacement MUST clear both studentId and old room binding even with preserveRoomBinding=true
@@ -1065,7 +1078,7 @@ class RepositoryInstrumentedTest {
             assertEquals("", current.boundRoomName)
 
             // Restore confirmed A session, then switch to B concurrently before A's applyEcardSync commits
-            val commitA = app.repository.commitEcardLoginSession(studentId = "2025000001", accessToken = "tok-a-live")
+            val commitA = app.repository.commitEcardLoginSession(studentId = "2510724109", accessToken = "tok-a-live")
             assertTrue(commitA.committed)
             val sessionA = app.repository.readEcardSession()
 
@@ -1074,7 +1087,7 @@ class RepositoryInstrumentedTest {
             val sessionB = app.repository.readEcardSession()
 
             val staleMint = app.repository.commitEcardLoginSession(
-                studentId = "2025000001",
+                studentId = "2510724109",
                 accessToken = "tok-a-stale-mint",
                 expectedPreMintEpoch = sessionA.sessionEpoch
             )
@@ -1084,7 +1097,7 @@ class RepositoryInstrumentedTest {
             try {
                 app.repository.applyEcardSync(
                     balanceYuan = 999.0,
-                    studentId = "2025000001",
+                    studentId = "2510724109",
                     records = listOf(CardRecordEntity("stale-a-1", CardRecordType.EXPENSE, "一食堂", 9.0, null, "2026-11-23T18:00:00")),
                     syncedAt = "2026-11-23T18:05",
                     expectedAccessToken = sessionA.accessToken,
@@ -1155,7 +1168,7 @@ class RepositoryInstrumentedTest {
         try {
             app.repository.clearEcardPaySession()
             app.repository.setEcardAutoSyncPaused(false)
-            app.repository.saveCampusProfile(CampusProfile(studentId = "2025000001", cardBalance = 50.0))
+            app.repository.saveCampusProfile(CampusProfile(studentId = "2510724109", cardBalance = 50.0))
 
             // 1. 401 expiry clears token while keeping same-account roomStudentId & dorm binding across re-login
             app.repository.saveEcardSession(
@@ -1163,17 +1176,17 @@ class RepositoryInstrumentedTest {
                 boundRoomJson = """{"elcsysid":"101"}""",
                 boundRoomName = "4号楼201",
                 preserveRoomBinding = false,
-                studentId = "2025000001"
+                studentId = "2510724109"
             )
             val pre401Epoch = app.repository.readEcardSession().sessionEpoch
             assertTrue(app.repository.clearEcardAccessToken("tok-a1", pre401Epoch))
             val after401 = app.repository.readEcardSession()
             assertEquals("", after401.accessToken)
-            assertEquals("2025000001", after401.roomStudentId)
+            assertEquals("2510724109", after401.roomStudentId)
             assertEquals("""{"elcsysid":"101"}""", after401.boundRoomJson)
 
             // Re-login same account without dorm params preserves 4号楼201
-            val relogin = app.repository.commitEcardLoginSession("2025000001", "tok-a2")
+            val relogin = app.repository.commitEcardLoginSession("2510724109", "tok-a2")
             assertTrue(relogin.committed)
             assertEquals("""{"elcsysid":"101"}""", app.repository.readEcardSession().boundRoomJson)
 
@@ -1183,7 +1196,7 @@ class RepositoryInstrumentedTest {
                 boundRoomJson = """{"elcsysid":"202"}""",
                 boundRoomName = "6号楼508",
                 preserveRoomBinding = true,
-                studentId = "2025000001"
+                studentId = "2510724109"
             )
             val sameMinuteBills = listOf(
                 CardRecordEntity("ecard-tx-1", CardRecordType.EXPENSE, "一食堂", 8.0, null, "2026-11-23T12:00:10"),
@@ -1193,7 +1206,7 @@ class RepositoryInstrumentedTest {
             )
             val outcome = app.repository.applyEcardSync(
                 balanceYuan = 88.5,
-                studentId = "2025000001",
+                studentId = "2510724109",
                 records = sameMinuteBills,
                 syncedAt = "2026-11-23T12:06",
                 electricityRoomLabel = "4号楼201",
@@ -1214,7 +1227,7 @@ class RepositoryInstrumentedTest {
             try {
                 app.repository.applyEcardSync(
                     balanceYuan = 12.0,
-                    studentId = "2025000001",
+                    studentId = "2510724109",
                     records = emptyList(),
                     syncedAt = "2026-11-23T12:07",
                     expectedAccessToken = null,

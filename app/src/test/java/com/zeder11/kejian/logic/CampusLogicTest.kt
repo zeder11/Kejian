@@ -16,6 +16,29 @@ import org.junit.Test
 
 class CampusLogicTest {
     @Test
+    fun parseScoreRejectsNonFiniteNumbers() {
+        for (value in listOf("NaN", "Infinity", "-Infinity", "1e999")) {
+            assertNull(value, CampusLogic.parseScoreNumeric(value))
+        }
+    }
+
+    @Test
+    fun electricityAnalysisUsesLatestRoomAndSkipsIntervalsEndingAtRechargeEntries() {
+        val readings = listOf(
+            ElectricityReadingEntity("a1", "测试宿舍A", 90.0, 54.0, "2026-11-10T08:00"),
+            ElectricityReadingEntity("b1", "测试宿舍B", 300.0, 180.0, "2026-11-10T14:00"),
+            ElectricityReadingEntity("a2", "测试宿舍A", 60.0, 36.0, "2026-11-11T08:00", note = "补记已缴电费"),
+            ElectricityReadingEntity("b2", "测试宿舍B", 200.0, 120.0, "2026-11-11T14:00"),
+            ElectricityReadingEntity("a3", "测试宿舍A", 52.0, 31.2, "2026-11-12T08:00")
+        )
+
+        val summary = CampusLogic.analyzeElectricity(readings, CampusProfile())
+        assertEquals("a3", summary.latest?.id)
+        assertEquals(8.0, summary.dailyKwh!!, 0.001)
+        assertNull(CampusLogic.analyzeElectricity(readings.filter { it.id != "a2" && it.id != "a1" }, CampusProfile()).dailyKwh)
+    }
+
+    @Test
     fun parseScoreAndBinaryGrade_mapNumericFiveLevelAndPassFail() {
         assertEquals(92.5, CampusLogic.parseScoreNumeric("92.5")!!, 0.001)
         assertEquals(150.0, CampusLogic.parseScoreNumeric("180")!!, 0.001)
@@ -86,6 +109,21 @@ class CampusLogicTest {
         // (28 + 3*4) / 12 = 40 / 12 = 3.33
         assertEquals(3.33, simulated.gpa, 0.001)
         assertEquals(4, simulated.gpaCourseCount)
+    }
+
+    @Test
+    fun summarizeGpa_handlesZeroEligibleCreditsWithoutNonFiniteValues() {
+        val grades = listOf(
+            GradeEntity(name = "零学分课", credit = 0.0, scoreText = "100", gradePoint = 4.0),
+            GradeEntity(name = "不计入绩点", credit = 2.0, scoreText = "95", gradePoint = 4.0, includedInGpa = false)
+        )
+
+        val summary = CampusLogic.summarizeGpa(grades, GpaScale.SIT_4_0, hypotheticalCourse = 0.0 to 100.0)
+        assertEquals(0.0, summary.gpa, 0.001)
+        assertEquals(0, summary.gpaCourseCount)
+        assertNull(summary.averageScore)
+        assertEquals(2.0, summary.totalCredits, 0.001)
+        assertEquals(2.0, summary.passedCredits, 0.001)
     }
 
     @Test
@@ -200,7 +238,7 @@ class CampusLogicTest {
         // 3. Switching studentId wipes old balance, timestamps, and dorm room binding
         val switched = CampusLogic.mergeEcardSyncProfile(
             current = fullSync.profile,
-            cleanStudentId = "2025000099",
+            cleanStudentId = "2510724999",
             nextBalance = 42.0,
             uniqueNewRecordCount = 1,
             syncedAt = "2026-11-22T14:00",
@@ -214,7 +252,7 @@ class CampusLogicTest {
             hasBoundRoomParams = false
         )
         assertTrue(switched.accountSwitched)
-        assertEquals("2025000099", switched.profile.studentId)
+        assertEquals("2510724999", switched.profile.studentId)
         assertEquals(42.0, switched.profile.cardBalance, 0.001)
         assertEquals("", switched.profile.dormRoomLabel)
         assertEquals("2026-11-22T14:00", switched.profile.cardLastUpdated)

@@ -1,6 +1,7 @@
 package com.zeder11.kejian.data
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -32,6 +33,59 @@ class RoomSchemaMigrationTest {
             .replace(Regex("""\s+"""), " ")
             .replace("( ", "(")
             .replace(" )", ")")
+
+    @Test
+    fun schemaV10_andMigration9To10_matchCourseMetadataColumns() {
+        fun schema(version: Int) = Json.parseToJsonElement(
+            resolveAppFile("schemas/com.zeder11.kejian.data.KeJianDatabase/$version.json").readText()
+        ).jsonObject.getValue("database").jsonObject
+
+        val db9 = schema(9)
+        val db10 = schema(10)
+        assertEquals(9, db9.getValue("version").jsonPrimitive.int)
+        assertEquals(10, db10.getValue("version").jsonPrimitive.int)
+        val tables9 = db9.getValue("entities").jsonArray.map { it.jsonObject }
+            .associateBy { it.getValue("tableName").jsonPrimitive.content }
+        val tables10 = db10.getValue("entities").jsonArray.map { it.jsonObject }
+            .associateBy { it.getValue("tableName").jsonPrimitive.content }
+        assertEquals(tables9 - "courses", tables10 - "courses")
+
+        val courses9 = tables9.getValue("courses")
+        val courses10 = tables10.getValue("courses")
+        assertEquals(courses9.getValue("primaryKey"), courses10.getValue("primaryKey"))
+        val fields9 = courses9.getValue("fields").jsonArray
+        val fields10 = courses10.getValue("fields").jsonArray
+        assertEquals(fields9.toList(), fields10.take(fields9.size))
+        val newFields = fields10.drop(fields9.size).map { it.jsonObject }
+        assertEquals(listOf("courseCode", "teachingClass"), newFields.map { it.getValue("columnName").jsonPrimitive.content })
+
+        val createSql = normalizeSql(courses10.getValue("createSql").jsonPrimitive.content)
+        val expectedMigrationSql = newFields.map { field ->
+            val name = field.getValue("columnName").jsonPrimitive.content
+            assertEquals("TEXT", field.getValue("affinity").jsonPrimitive.content)
+            assertTrue(field.getValue("notNull").jsonPrimitive.boolean)
+            assertEquals("''", field.getValue("defaultValue").jsonPrimitive.content)
+            val column = "`$name` TEXT NOT NULL DEFAULT ''"
+            assertTrue(createSql.contains(column))
+            "ALTER TABLE `courses` ADD COLUMN $column"
+        }
+        val dbSource = resolveAppFile("src/main/java/com/zeder11/kejian/data/Database.kt").readText()
+        val migrationBody = Regex(
+            """val\s+MIGRATION_9_10\s*=\s*object\s*:\s*Migration\(9,\s*10\)\s*\{(.*?)^\s*\}""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.MULTILINE)
+        ).find(dbSource)?.groupValues?.get(1) ?: error("缺少 MIGRATION_9_10")
+        val migrationSql = Regex("""db\.execSQL\("([^"]+)"\)""").findAll(migrationBody)
+            .map { normalizeSql(it.groupValues[1]) }.toList()
+        assertEquals(expectedMigrationSql, migrationSql)
+
+        val registration = Regex("""\.addMigrations\(([^)]*)\)""")
+            .find(dbSource.substringAfter("fun create(context: Context)"))?.groupValues?.get(1)
+            ?: error("KeJianDatabase.create 缺少迁移注册")
+        assertEquals(
+            (1..9).map { "MIGRATION_${it}_${it + 1}" },
+            Regex("""MIGRATION_\d+_\d+""").findAll(registration).map { it.value }.toList()
+        )
+    }
 
     @Test
     fun schemaV7_andMigration6To7_matchArchivedSemestersDdlExactly() {
@@ -141,7 +195,7 @@ class RoomSchemaMigrationTest {
         assertTrue("KeJianDatabase.create 必须注册 MIGRATION_7_8", dbSource.contains("MIGRATION_7_8"))
 
         val settings = SemesterSettings(firstWeekMonday = "2027-02-22", totalWeeks = 18, periods = xuhuiPeriodTimes())
-        val profile = CampusProfile(studentId = "2025000001", cardBalance = 57.5, dormRoomLabel = "奉贤1-101")
+        val profile = CampusProfile(studentId = "2510724109", cardBalance = 57.5, dormRoomLabel = "奉贤1-101")
         val row = BackupCodec.encodeAppConfig(settings, profile)
         assertEquals(AppConfigEntity.ACTIVE_ID, row.id)
         assertEquals(settings, BackupCodec.decodeSemesterSettings(row.semesterSettingsJson))
