@@ -21,6 +21,12 @@ data class ActivityTimeWindow(
     val end: LocalTime
 )
 
+data class ValidatedActivityScheduleInput(
+    val date: String?,
+    val startTime: String?,
+    val endTime: String?
+)
+
 data class SecondClassSubItemProgress(
     val rule: SecondClassSubItemRule,
     val schoolScaled: Int?,
@@ -304,5 +310,47 @@ object SecondClassLogic {
             }
         }
         return pending to scheduled
+    }
+
+    fun validateCampusActivityScheduleInput(
+        dateText: String,
+        startTimeText: String,
+        endTimeText: String
+    ): Result<ValidatedActivityScheduleInput> {
+        val cleanDate = dateText.trim().ifBlank { null }
+        val cleanStart = startTimeText.trim().ifBlank { null }
+        val cleanEnd = endTimeText.trim().ifBlank { null }
+        if (cleanDate != null) {
+            runCatching { LocalDate.parse(cleanDate) }.getOrElse {
+                return Result.failure(IllegalArgumentException("日期格式应为 YYYY-MM-DD，例如 2026-11-26"))
+            }
+        }
+        val parsedStart = cleanStart?.let {
+            runCatching { LocalTime.parse(it) }.getOrElse {
+                return Result.failure(IllegalArgumentException("开始时间格式应为 HH:mm，例如 14:00"))
+            }
+        }
+        val parsedEnd = cleanEnd?.let {
+            runCatching { LocalTime.parse(it) }.getOrElse {
+                return Result.failure(IllegalArgumentException("结束时间格式应为 HH:mm，例如 16:00"))
+            }
+        }
+        if ((cleanDate != null || cleanStart != null || cleanEnd != null) &&
+            (cleanDate == null || parsedStart == null || parsedEnd == null)
+        ) {
+            return Result.failure(
+                IllegalArgumentException("如果要排入课表，请同时填写完整的日期、开始时间和结束时间；或全部留空先放入「待安排」")
+            )
+        }
+        if (parsedStart != null && parsedEnd != null && !parsedEnd.isAfter(parsedStart)) {
+            return Result.failure(IllegalArgumentException("结束时间必须晚于开始时间"))
+        }
+        return Result.success(
+            ValidatedActivityScheduleInput(
+                date = cleanDate,
+                startTime = cleanStart,
+                endTime = cleanEnd
+            )
+        )
     }
 }

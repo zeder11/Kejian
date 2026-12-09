@@ -1092,6 +1092,50 @@ object SitPortalParser {
         )
     }
 
+    private const val SECOND_CLASS_WHITESPACE = """[\t-\r \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]"""
+    private val secondClassZeroWidth = Regex("[\u200B-\u200D\uFEFF]")
+    private val secondClassStudentId = Regex("[0-9]{8,12}")
+    private val secondClassIdOnly = Regex("""[（(]?([0-9]{8,12})[）)]?""")
+    private val secondClassLabeledId =
+        Regex("""(?:^|$SECOND_CLASS_WHITESPACE|[，,;；|])学号$SECOND_CLASS_WHITESPACE*[:：]?$SECOND_CLASS_WHITESPACE*([0-9]{8,12})(?![0-9])""")
+    private val secondClassIdLabel = Regex("""学号$SECOND_CLASS_WHITESPACE*[:：]?""")
+    private val secondClassProfileHeader = Regex("""([^0-9:：]{2,24}?)$SECOND_CLASS_WHITESPACE*[（(]?([0-9]{8,12})[）)]?""")
+    private val secondClassProfileName = Regex("[^0-9:：]{2,24}")
+    private val secondClassProfileField =
+        Regex("""^(年$SECOND_CLASS_WHITESPACE*级|学$SECOND_CLASS_WHITESPACE*院|专$SECOND_CLASS_WHITESPACE*业|班$SECOND_CLASS_WHITESPACE*级)$SECOND_CLASS_WHITESPACE*(?:[:：]|$)""")
+    private val secondClassProfileWhitespace = Regex("$SECOND_CLASS_WHITESPACE+")
+    private val secondClassProfileControls = setOf("全选", "导出", "重置条件", "第二课堂学分情况")
+
+    private fun extractSecondClassStudentId(lines: List<String>): String {
+        val cleaned = lines.mapNotNull { raw ->
+            secondClassZeroWidth.replace(raw, "").trim().takeIf(String::isNotEmpty)
+        }
+        for ((index, line) in cleaned.withIndex()) {
+            secondClassLabeledId.find(line)?.let { return it.groupValues[1] }
+            if (secondClassIdLabel.matches(line)) {
+                val next = cleaned.getOrNull(index + 1).orEmpty()
+                secondClassIdOnly.matchEntire(next)?.let { return it.groupValues[1] }
+            }
+        }
+
+        for ((index, line) in cleaned.withIndex()) {
+            val previous = cleaned.getOrNull(index - 1).orEmpty()
+            val headerMatch = secondClassProfileHeader.matchEntire(line)
+            val candidate = headerMatch?.takeIf { it.groupValues[1].trim() !in secondClassProfileControls }?.groupValues?.get(2)
+                ?: secondClassIdOnly.matchEntire(line)?.takeIf {
+                    secondClassProfileName.matches(previous) && previous !in secondClassProfileControls
+                }?.groupValues?.get(1)
+                ?: continue
+            val fields = (index + 1..minOf(cleaned.lastIndex, index + 12)).mapNotNullTo(mutableSetOf()) {
+                secondClassProfileField.find(cleaned[it])?.groupValues?.get(1)?.let { label ->
+                    secondClassProfileWhitespace.replace(label, "")
+                }
+            }
+            if (fields.size >= 2 && fields.any { it != "学院" }) return candidate
+        }
+        return ""
+    }
+
     /** Parses second-class summary JSON extracted from `https://xg.sit.edu.cn/dektxf/xfqktj`. */
     fun parseSecondClassSummaryJson(
         rawJson: String,
@@ -1115,8 +1159,9 @@ object SitPortalParser {
                 fieldMap[key] = value
             }
         }
-        (root["lines"] as? JsonArray)?.forEach { el ->
-            val line = (el as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        val lines = (root["lines"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        for (line in lines) {
             val sepIdx = line.indexOf('：').takeIf { it > 0 } ?: line.indexOf(':').takeIf { it > 0 } ?: -1
             if (sepIdx > 0) {
                 val key = line.substring(0, sepIdx).trim()
@@ -1161,7 +1206,8 @@ object SitPortalParser {
         }
 
         val ownerStudentId = root.str("studentId").trim()
-            .ifBlank { fieldMap["学号"].orEmpty().trim() }
+            .ifBlank { fieldMap["学号"]?.takeIf(secondClassStudentId::matches).orEmpty() }
+            .ifBlank { extractSecondClassStudentId(lines) }
 
         SecondClassSummarySnapshot(
             syncedAt = syncedAt,

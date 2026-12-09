@@ -12,20 +12,33 @@ import android.text.TextPaint
 import android.text.TextUtils
 import androidx.compose.ui.graphics.toArgb
 import com.zeder11.kejian.data.AppearanceSettings
+import com.zeder11.kejian.data.CampusActivityEntity
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.DayOverrideEntity
 import com.zeder11.kejian.data.DayOverrideType
 import com.zeder11.kejian.data.ExamEntity
+import com.zeder11.kejian.data.PeriodTime
 import com.zeder11.kejian.data.SemesterSettings
 import com.zeder11.kejian.data.SessionEntity
 import com.zeder11.kejian.data.SessionExceptionEntity
+import com.zeder11.kejian.logic.DaySchedulePlan
+import com.zeder11.kejian.logic.PlacedOccurrence
 import com.zeder11.kejian.logic.ScheduleLogic
+import com.zeder11.kejian.logic.SecondClassLogic
 import com.zeder11.kejian.ui.CourseDark
 import com.zeder11.kejian.ui.CourseLight
 import com.zeder11.kejian.ui.weekdayShort
+import java.time.Duration
 import java.time.LocalDate
+import java.time.LocalTime
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+
+internal data class WeekGridLayoutMetrics(
+    val days: List<Int>,
+    val includeWeekend: Boolean,
+    val visiblePeriods: Int
+)
 
 internal object WeekGridWidgetRenderer {
     // Strictly cap pixel buffer under Android RemoteViews Binder IPC limit (< 1 MB).
@@ -46,6 +59,94 @@ internal object WeekGridWidgetRenderer {
         }
     }
 
+    internal fun computeGridLayoutMetrics(
+        today: LocalDate,
+        plansByDay: Map<Int, DaySchedulePlan>,
+        placedByDay: Map<Int, List<PlacedOccurrence>>,
+        examsByDate: Map<String, List<ExamEntity>>,
+        activitiesByDate: Map<String, List<CampusActivityEntity>>,
+        settings: SemesterSettings
+    ): WeekGridLayoutMetrics {
+        val hasWeekendActivity = (6..7).any { day ->
+            val p = plansByDay.getValue(day)
+            val dateStr = p.date.toString()
+            p.occurrences.isNotEmpty() ||
+                p.dayOverride != null ||
+                examsByDate.containsKey(dateStr) ||
+                activitiesByDate[dateStr].orEmpty().any { SecondClassLogic.isSchedulable(it) }
+        }
+        val includeWeekend = hasWeekendActivity || today.dayOfWeek.value >= 6
+        val days = if (includeWeekend) (1..7).toList() else (1..5).toList()
+
+        val sortedPeriods = settings.periods.sortedBy { it.period }
+        val totalPeriods = sortedPeriods.size.coerceAtLeast(1)
+        val maxClassPeriod = days.maxOfOrNull { day ->
+            placedByDay[day].orEmpty().maxOfOrNull { it.occurrence.session.endPeriod } ?: 0
+        } ?: 0
+        val maxActivityPeriod = days.maxOfOrNull { day ->
+            val dateStr = plansByDay.getValue(day).date.toString()
+            activitiesByDate[dateStr].orEmpty()
+                .filter { SecondClassLogic.isSchedulable(it) }
+                .mapNotNull { act ->
+                    val win = SecondClassLogic.parseActivityWindow(act) ?: return@mapNotNull null
+                    periodIndexForEnd(win.end, sortedPeriods)
+                }
+                .maxOrNull() ?: 0
+        } ?: 0
+        val maxUsedPeriod = maxOf(maxClassPeriod, maxActivityPeriod)
+        val visiblePeriods = maxOf(8.coerceAtMost(totalPeriods), maxUsedPeriod).coerceIn(1, totalPeriods)
+        return WeekGridLayoutMetrics(
+            days = days,
+            includeWeekend = includeWeekend,
+            visiblePeriods = visiblePeriods
+        )
+    }
+
+    private fun periodIndexForEnd(endTime: LocalTime, sortedPeriods: List<PeriodTime>): Int {
+        for (p in sortedPeriods) {
+            val pEnd = runCatching { LocalTime.parse(p.end) }.getOrNull() ?: continue
+            if (!endTime.isAfter(pEnd)) return p.period
+        }
+        return sortedPeriods.lastOrNull()?.period ?: 0
+    }
+
+    private fun timeToPeriodFraction(time: LocalTime, sortedPeriods: List<PeriodTime>): Float {
+        if (sortedPeriods.isEmpty()) return 0f
+        sortedPeriods.forEachIndexed { index, pt ->
+            val pStart = runCatching { LocalTime.parse(pt.start) }.getOrNull() ?: return@forEachIndexed
+            val pEnd = runCatching { LocalTime.parse(pt.end) }.getOrNull() ?: return@forEachIndexed
+            if (!time.isAfter(pStart)) return index.toFloat()
+            if (!time.isAfter(pEnd)) {
+                val totalMin = Duration.between(pStart, pEnd).toMinutes().coerceAtLeast(1L).toFloat()
+                val elapsedMin = Duration.between(pStart, time).toMinutes().coerceAtLeast(0L).toFloat()
+                return index + (elapsedMin / totalMin).coerceIn(0f, 1f)
+            }
+        }
+        return sortedPeriods.size.toFloat()
+    }
+
+    internal fun activityVerticalSpan(
+        startTime: LocalTime,
+        endTime: LocalTime,
+        periods: List<PeriodTime>,
+        visiblePeriods: Int
+    ): Pair<Float, Float>? {
+        val safeVisible = visiblePeriods.coerceAtLeast(1)
+        val slice = periods.sortedBy { it.period }.take(safeVisible)
+        if (slice.isEmpty() || !endTime.isAfter(startTime)) return null
+        val rawStart = timeToPeriodFraction(startTime, slice).coerceIn(0f, safeVisible.toFloat())
+        val rawEnd = timeToPeriodFraction(endTime, slice).coerceIn(0f, safeVisible.toFloat())
+        if (rawEnd <= rawStart && rawStart >= safeVisible.toFloat()) return null
+        val minSpan = 0.85f.coerceAtMost(safeVisible.toFloat())
+        var endFrac = maxOf(rawEnd, rawStart + minSpan)
+        var startFrac = rawStart
+        if (endFrac > safeVisible.toFloat()) {
+            endFrac = safeVisible.toFloat()
+            startFrac = (endFrac - minSpan).coerceAtLeast(0f)
+        }
+        return startFrac to endFrac
+    }
+
     internal fun renderWeekGridBitmap(
         widthDp: Int,
         heightDp: Int,
@@ -57,6 +158,7 @@ internal object WeekGridWidgetRenderer {
         dayOverrides: List<DayOverrideEntity>,
         sessionExceptions: List<SessionExceptionEntity>,
         exams: List<ExamEntity>,
+        campusActivities: List<CampusActivityEntity> = emptyList(),
         appearance: AppearanceSettings,
         theme: WidgetThemeColors
     ): Bitmap {
@@ -73,23 +175,27 @@ internal object WeekGridWidgetRenderer {
         }
         val dateSet = plansByDay.values.map { it.date.toString() }.toSet()
         val examsByDate = exams.filter { it.date in dateSet }.groupBy { it.date }
-        val hasWeekendActivity = (6..7).any { day ->
-            val p = plansByDay.getValue(day)
-            p.occurrences.isNotEmpty() || p.dayOverride != null || examsByDate.containsKey(p.date.toString())
-        }
-        val includeWeekend = hasWeekendActivity || today.dayOfWeek.value >= 6
-        val days = if (includeWeekend) (1..7).toList() else (1..5).toList()
+        val activitiesByDate = campusActivities
+            .filter { SecondClassLogic.isSchedulable(it) && it.date?.trim() in dateSet }
+            .sortedWith(compareBy({ it.date.orEmpty() }, { it.startTime.orEmpty() }, { it.title }))
+            .groupBy { it.date.orEmpty() }
 
-        val placedByDay = days.associateWith { day ->
+        val placedByDay = (1..7).associateWith { day ->
             val p = plansByDay.getValue(day)
             if (p.dayOverride?.type == DayOverrideType.SKIP) emptyList()
             else ScheduleLogic.assignOverlapColumns(p.occurrences)
         }
-        val maxUsedPeriod = days.maxOfOrNull { day ->
-            placedByDay.getValue(day).maxOfOrNull { it.occurrence.session.endPeriod } ?: 0
-        } ?: 0
-        val totalPeriods = settings.periods.size.coerceAtLeast(1)
-        val visiblePeriods = maxOf(8.coerceAtMost(totalPeriods), maxUsedPeriod).coerceIn(1, totalPeriods)
+        val metrics = computeGridLayoutMetrics(
+            today = today,
+            plansByDay = plansByDay,
+            placedByDay = placedByDay,
+            examsByDate = examsByDate,
+            activitiesByDate = activitiesByDate,
+            settings = settings
+        )
+        val includeWeekend = metrics.includeWeekend
+        val days = metrics.days
+        val visiblePeriods = metrics.visiblePeriods
 
         val bitmap = Bitmap.createBitmap(widthPx, heightPx, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bitmap)
@@ -290,6 +396,76 @@ internal object WeekGridWidgetRenderer {
                     canvas.clipRect(rect)
                     canvas.translate(rect.left + 3f, cy)
                     locLayout.draw(canvas)
+                    canvas.restore()
+                }
+            }
+        }
+
+        val activityFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = (primaryColor and 0x00FFFFFF) or (if (theme.isNight) 0x3D000000 else 0x29000000)
+        }
+        val activityStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.2f
+            color = (primaryColor and 0x00FFFFFF) or 0xAA000000.toInt()
+            pathEffect = DashPathEffect(floatArrayOf(4f, 3f), 0f)
+        }
+        val activityTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = primaryColor
+            textSize = if (includeWeekend) 10f else 11f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        days.forEachIndexed { idx, day ->
+            val colLeft = railWidth + idx * dayWidth
+            val dateStr = plansByDay.getValue(day).date.toString()
+            for (act in activitiesByDate[dateStr].orEmpty()) {
+                val win = SecondClassLogic.parseActivityWindow(act) ?: continue
+                val (startFrac, endFrac) = activityVerticalSpan(
+                    win.start,
+                    win.end,
+                    settings.periods,
+                    visiblePeriods
+                ) ?: continue
+                val top = headerHeight + startFrac * periodHeight + 1.5f
+                val bottom = headerHeight + endFrac * periodHeight - 1.5f
+                val rect = RectF(colLeft + 2f, top, colLeft + dayWidth - 2f, bottom)
+                if (rect.width() <= 6f || rect.height() <= 6f) continue
+                canvas.drawRoundRect(rect, 7f, 7f, activityFillPaint)
+                canvas.drawRoundRect(rect, 7f, 7f, activityStrokePaint)
+                val availW = (rect.width() - 6f).toInt().coerceAtLeast(8)
+                val label = "活·${act.title}"
+                val titleLayout = StaticLayout.Builder
+                    .obtain(label, 0, label.length, activityTitlePaint, availW)
+                    .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                    .setIncludePad(false)
+                    .setMaxLines(if (rect.height() >= 34f) 2 else 1)
+                    .setEllipsize(TextUtils.TruncateAt.END)
+                    .build()
+                val subText = act.location.trim().ifBlank { "${act.startTime.orEmpty()}–${act.endTime.orEmpty()}" }
+                val subLayout = if (subText.isNotBlank() && rect.height() - titleLayout.height >= 12f) {
+                    StaticLayout.Builder
+                        .obtain(subText, 0, subText.length, locPaint, availW)
+                        .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                        .setIncludePad(false)
+                        .setMaxLines(1)
+                        .setEllipsize(TextUtils.TruncateAt.END)
+                        .build()
+                } else {
+                    null
+                }
+                val totalH = titleLayout.height + (if (subLayout != null) 1.5f + subLayout.height else 0f)
+                var cy = rect.top + ((rect.height() - totalH).coerceAtLeast(0f) / 2f)
+                canvas.save()
+                canvas.clipRect(rect)
+                canvas.translate(rect.left + 3f, cy)
+                titleLayout.draw(canvas)
+                canvas.restore()
+                if (subLayout != null) {
+                    cy += titleLayout.height + 1.5f
+                    canvas.save()
+                    canvas.clipRect(rect)
+                    canvas.translate(rect.left + 3f, cy)
+                    subLayout.draw(canvas)
                     canvas.restore()
                 }
             }

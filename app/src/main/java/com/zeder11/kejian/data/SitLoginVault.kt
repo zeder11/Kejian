@@ -73,7 +73,7 @@ internal class SitLoginVault(context: Context, private val keyAlias: String = "k
         synchronized(lock) {
             file.delete()
             if (path.exists()) throw IOException("Could not clear local credentials")
-            keyStore().deleteEntry(keyAlias)
+            runCatching { keyStore().deleteEntry(keyAlias) }
         }
     }
 

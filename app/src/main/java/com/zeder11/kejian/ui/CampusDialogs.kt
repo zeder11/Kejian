@@ -123,10 +123,14 @@ fun CampusConfigDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item {
+                        val accountWillReset = profile.studentId.isNotBlank() && studentId.trim() != profile.studentId.trim()
                         OutlinedTextField(
                             value = studentId,
                             onValueChange = { studentId = it },
                             label = { Text("学号（用于一键复制充值）") },
+                            supportingText = if (accountWillReset) {
+                                { Text("修改或清空学号将清空已同步的校园卡余额、流水与余电，并需要重新登录") }
+                            } else null,
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )

@@ -533,8 +533,8 @@ class ScheduleRepository(
     suspend fun applySecondClassSummarySync(
         snapshot: SecondClassSummarySnapshot,
         expectedSyncEpoch: Long
-    ): Boolean {
-        val batch = applySecondClassAllSync(
+    ): SecondClassBatchSyncOutcome {
+        return applySecondClassAllSync(
             parsed = ParsedSecondClassAll(
                 studentId = snapshot.ownerStudentId,
                 summary = SectionSyncOutcome(SecondClassSyncStatus.COMPLETE, data = snapshot),
@@ -543,14 +543,13 @@ class ScheduleRepository(
             ),
             expectedSyncEpoch = expectedSyncEpoch
         )
-        return batch.rejected == null && batch.summaryApplied
     }
 
     suspend fun mergeSecondClassRecordsSync(
         parsed: ParsedSecondClassRecords,
         expectedSyncEpoch: Long
-    ): SecondClassRecordsMergeOutcome? {
-        val batch = applySecondClassAllSync(
+    ): SecondClassBatchSyncOutcome {
+        return applySecondClassAllSync(
             parsed = ParsedSecondClassAll(
                 studentId = parsed.studentId,
                 summary = SectionSyncOutcome(SecondClassSyncStatus.FAILED),
@@ -559,14 +558,13 @@ class ScheduleRepository(
             ),
             expectedSyncEpoch = expectedSyncEpoch
         )
-        return if (batch.rejected == null) batch.recordsOutcome else null
     }
 
     suspend fun mergeAppliedActivitiesSync(
         parsed: ParsedAppliedActivities,
         expectedSyncEpoch: Long
-    ): AppliedActivitiesMergeOutcome? {
-        val batch = applySecondClassAllSync(
+    ): SecondClassBatchSyncOutcome {
+        return applySecondClassAllSync(
             parsed = ParsedSecondClassAll(
                 studentId = parsed.studentId,
                 summary = SectionSyncOutcome(SecondClassSyncStatus.FAILED),
@@ -575,7 +573,6 @@ class ScheduleRepository(
             ),
             expectedSyncEpoch = expectedSyncEpoch
         )
-        return if (batch.rejected == null) batch.activitiesOutcome else null
     }
 
     suspend fun saveSecondClassRecord(record: SecondClassRecordEntity) {
@@ -724,6 +721,29 @@ class ScheduleRepository(
         onDataChanged()
     }
 
+    suspend fun importPortalExams(imported: List<ExamEntity>): CampusLogic.PortalExamMergeResult {
+        val result = writeMutex.withLock {
+            val res = CampusLogic.mergePortalExams(dao.getExamsOnce(), imported)
+            if (res.toUpsert.isNotEmpty()) {
+                dao.upsertExams(res.toUpsert)
+            }
+            res
+        }
+        if (result.toUpsert.isNotEmpty()) onDataChanged()
+        return result
+    }
+
+    suspend fun importPortalGrades(imported: List<GradeEntity>): Int {
+        val merged = writeMutex.withLock {
+            val next = CampusLogic.mergePortalGrades(dao.getGradesOnce(), imported)
+            if (next.isNotEmpty()) {
+                dao.upsertGrades(next)
+            }
+            next
+        }
+        return merged.size
+    }
+
     suspend fun saveExams(exams: List<ExamEntity>) {
         writeMutex.withLock {
             dao.upsertExams(exams)
@@ -758,8 +778,31 @@ class ScheduleRepository(
 
     suspend fun saveCampusProfile(profile: CampusProfile) {
         writeMutex.withLock {
-            val (curSettings, _) = ensureConfigLocked()
-            dao.upsertAppConfig(BackupCodec.encodeAppConfig(curSettings, profile))
+            val (curSettings, storedProfile) = ensureConfigLocked()
+            val currentSession = settingsStore.readEcardSession()
+            val resolution = CampusLogic.resolveManualProfileSave(
+                stored = storedProfile,
+                incoming = profile,
+                sessionStudentId = currentSession.studentId,
+                sessionRoomStudentId = currentSession.roomStudentId
+            )
+            val encoded = BackupCodec.encodeAppConfig(curSettings, resolution.profile)
+            if (resolution.clearEcardAccountData) {
+                dao.commitCampusChanges(
+                    cardRecords = emptyList(),
+                    electricityReading = null,
+                    config = encoded,
+                    clearPreviousAccount = true
+                )
+            } else {
+                dao.upsertAppConfig(encoded)
+            }
+            if (resolution.clearEcardSession) {
+                withContext(NonCancellable) {
+                    settingsStore.clearEcardSession(clearRoomBinding = true)
+                    EcardPaymentCodeClient.clearCachedToken()
+                }
+            }
         }
         onDataChanged()
     }
@@ -1099,6 +1142,12 @@ class ScheduleRepository(
                 if ((conflictingSession && (expectedAccessToken != null || cleanStudentId.isBlank())) ||
                     (conflictingPayload && expectedAccessToken != null)
                 ) {
+                    if (expectedAccessToken != null) {
+                        withContext(NonCancellable) {
+                            settingsStore.clearEcardSession(clearRoomBinding = true)
+                            EcardPaymentCodeClient.clearCachedToken()
+                        }
+                    }
                     throw StaleEcardSessionException()
                 }
             }
@@ -1172,12 +1221,20 @@ class ScheduleRepository(
             } else {
                 sections
             }
+            val existingElectricityReadings = if (accountSwitched) emptyList() else dao.getElectricityReadingsOnce()
+            val previousSyncedRoom = existingElectricityReadings
+                .firstOrNull { it.note == "电子校园卡同步" }
+                ?.roomLabel
+                ?.trim()
+                .orEmpty()
+            val roomBindingChanged = !incomingRoomJson.isNullOrBlank() &&
+                currentSession.boundRoomJson.isNotBlank() &&
+                incomingRoomJson.trim() != currentSession.boundRoomJson.trim()
+            val prevBoundRoomName = currentSession.boundRoomName.trim().ifBlank { previousSyncedRoom }
             val lowAlert = syncedKwh != null && current.lowElectricityAlertEnabled && syncedKwh <= current.lowElectricityKwh
             val reading = syncedKwh?.let { kwh ->
                 val targetRoom = effectiveCleanRoom.ifBlank { current.dormRoomLabel.ifBlank { "校园卡绑定宿舍" } }
-                val latestElec = if (accountSwitched) null else {
-                    dao.getElectricityReadingsOnce().firstOrNull { it.roomLabel == targetRoom }
-                }
+                val latestElec = existingElectricityReadings.firstOrNull { it.roomLabel == targetRoom }
                 val sameReadingRecent = latestElec != null &&
                     kotlin.math.abs(latestElec.remainingKwh - kwh) < 0.01 &&
                     latestElec.recordedAt.take(15) == syncedAt.take(15)
@@ -1204,7 +1261,9 @@ class ScheduleRepository(
                 cleanRoom = effectiveCleanRoom,
                 syncedKwh = syncedKwh,
                 sections = effectiveSections,
-                hasBoundRoomParams = boundRoomPresent
+                hasBoundRoomParams = boundRoomPresent,
+                roomBindingChanged = roomBindingChanged,
+                previousBoundRoomName = prevBoundRoomName
             )
             dao.commitCampusChanges(
                 cardRecords = uniqueNew,

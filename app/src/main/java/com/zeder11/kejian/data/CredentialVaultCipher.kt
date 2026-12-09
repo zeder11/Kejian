@@ -4,33 +4,47 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 
-internal fun newVaultEncryptionCipher(store: KeyStore, keyAlias: String, transformation: String): Cipher {
-    val cipher = Cipher.getInstance(transformation)
+internal fun newVaultEncryptionCipher(store: KeyStore, keyAlias: String, transformation: String): Cipher =
+    newVaultEncryptionCipher(
+        loadExistingKey = { store.getKey(keyAlias, null) as? SecretKey },
+        deleteKey = { runCatching { store.deleteEntry(keyAlias) } },
+        initCipher = { key -> Cipher.getInstance(transformation).apply { init(Cipher.ENCRYPT_MODE, key) } },
+        generateReplacementKey = {
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            generator.init(
+                KeyGenParameterSpec.Builder(
+                    keyAlias,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            generator.generateKey()
+        }
+    )
+
+internal inline fun <K, C> newVaultEncryptionCipher(
+    loadExistingKey: () -> K?,
+    deleteKey: () -> Unit,
+    initCipher: (K) -> C,
+    generateReplacementKey: () -> K
+): C {
     try {
-        val existingKey = store.getKey(keyAlias, null) as? SecretKey
+        val existingKey = loadExistingKey()
         if (existingKey != null) {
-            cipher.init(Cipher.ENCRYPT_MODE, existingKey)
-            return cipher
+            return initCipher(existingKey)
         }
     } catch (_: GeneralSecurityException) {
-        store.deleteEntry(keyAlias)
+        runCatching { deleteKey() }
+    } catch (_: ProviderException) {
+        runCatching { deleteKey() }
     }
-
-    val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-    generator.init(
-        KeyGenParameterSpec.Builder(
-            keyAlias,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-    )
-    val replacementKey = generator.generateKey()
-    return Cipher.getInstance(transformation).apply { init(Cipher.ENCRYPT_MODE, replacementKey) }
+    return initCipher(generateReplacementKey())
 }

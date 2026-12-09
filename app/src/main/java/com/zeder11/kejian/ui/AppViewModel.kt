@@ -843,6 +843,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun readSecondClassSyncEpoch(): Long = repository.readSecondClassSyncEpoch()
 
+    private fun secondClassRejectMessage(reason: ScheduleRepository.SecondClassSyncRejectReason): String =
+        when (reason) {
+            ScheduleRepository.SecondClassSyncRejectReason.STALE_EPOCH ->
+                "同步请求已过期（账号或备份已变更），请重新同步"
+            ScheduleRepository.SecondClassSyncRejectReason.UNIDENTIFIED_ACCOUNT ->
+                "当前页面未识别到学号，为避免混入已绑定账号数据，未写入"
+            ScheduleRepository.SecondClassSyncRejectReason.CONFLICTING_ACCOUNT_IN_BATCH ->
+                "同步结果包含不一致的学号，已取消写入"
+        }
+
     suspend fun syncSecondClassSummaryFromPortalJson(
         rawJson: String,
         expectedSyncEpoch: Long?
@@ -850,9 +860,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val snapshot = SitPortalParser.parseSecondClassSummaryJson(rawJson)
             .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
-        val applied = repository.applySecondClassSummarySync(snapshot, epoch)
-        if (!applied) {
-            return Result.failure(IllegalStateException("同步请求已过期（账号或备份已变更），请重新点击同步"))
+        val batch = repository.applySecondClassSummarySync(snapshot, epoch)
+        batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
+        if (!batch.summaryApplied) {
+            return Result.failure(IllegalStateException("未能应用第二课堂学分汇总，请重新同步"))
         }
         val effText = SecondClassLogic.formatCredits(snapshot.effectiveCreditsScaled)
         val rawText = SecondClassLogic.formatCredits(snapshot.totalScoreScaled)
@@ -866,8 +877,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = SitPortalParser.parseSecondClassRecordsJson(rawJson)
             .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
-        val outcome = repository.mergeSecondClassRecordsSync(parsed, epoch)
-            ?: return Result.failure(IllegalStateException("同步请求已过期（账号或备份已变更），请重新点击同步"))
+        val batch = repository.mergeSecondClassRecordsSync(parsed, epoch)
+        batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
+        val outcome = batch.recordsOutcome
+            ?: return Result.failure(IllegalStateException("未能合并认定明细，请重新同步"))
         val partialNote = if (outcome.status == com.zeder11.kejian.sit.SecondClassSyncStatus.PARTIAL) "（当前页部分同步，可翻页后继续同步）" else ""
         val linkedNote = if (outcome.linkedEstimateCount > 0) " · 关联 ${outcome.linkedEstimateCount} 条本地估算" else ""
         return Result.success("认定明细已合并：新增 ${outcome.addedCount} 条，更新 ${outcome.updatedCount} 条$linkedNote$partialNote")
@@ -880,8 +893,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = SitPortalParser.parseAppliedActivitiesJson(rawJson)
             .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
-        val outcome = repository.mergeAppliedActivitiesSync(parsed, epoch)
-            ?: return Result.failure(IllegalStateException("同步请求已过期（账号或备份已变更），请重新点击同步"))
+        val batch = repository.mergeAppliedActivitiesSync(parsed, epoch)
+        batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
+        val outcome = batch.activitiesOutcome
+            ?: return Result.failure(IllegalStateException("未能同步已报名活动，请重新同步"))
         val details = buildList {
             if (outcome.addedCount > 0) add("新增 ${outcome.addedCount} 项")
             if (outcome.updatedCount > 0) add("更新 ${outcome.updatedCount} 项")
@@ -903,15 +918,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
         val batch = repository.applySecondClassAllSync(parsed, epoch)
-        when (batch.rejected) {
-            ScheduleRepository.SecondClassSyncRejectReason.STALE_EPOCH ->
-                return Result.failure(IllegalStateException("同步请求已过期（账号或备份已变更），请重新同步"))
-            ScheduleRepository.SecondClassSyncRejectReason.UNIDENTIFIED_ACCOUNT ->
-                return Result.failure(IllegalStateException("当前页面未识别到学号，为避免混入已绑定账号数据，未写入"))
-            ScheduleRepository.SecondClassSyncRejectReason.CONFLICTING_ACCOUNT_IN_BATCH ->
-                return Result.failure(IllegalStateException("同步结果包含不一致的学号，已取消写入"))
-            null -> Unit
-        }
+        batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
         return Result.success(GuidedPortalSyncReducer.buildSecondClassGuidedResult(parsed, batch))
     }
 
@@ -982,30 +989,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     ): Result<Unit> {
         val cleanTitle = title.trim()
         if (cleanTitle.isEmpty()) return Result.failure(IllegalArgumentException("请填写活动名称"))
-        val cleanDate = dateText.trim().ifBlank { null }
-        val cleanStart = startTimeText.trim().ifBlank { null }
-        val cleanEnd = endTimeText.trim().ifBlank { null }
-        if (cleanDate != null) {
-            runCatching { LocalDate.parse(cleanDate) }.getOrElse {
-                return Result.failure(IllegalArgumentException("日期格式应为 YYYY-MM-DD，例如 2026-11-26"))
-            }
-        }
-        val parsedStart = cleanStart?.let {
-            runCatching { LocalTime.parse(it) }.getOrElse {
-                return Result.failure(IllegalArgumentException("开始时间格式应为 HH:mm，例如 14:00"))
-            }
-        }
-        val parsedEnd = cleanEnd?.let {
-            runCatching { LocalTime.parse(it) }.getOrElse {
-                return Result.failure(IllegalArgumentException("结束时间格式应为 HH:mm，例如 16:00"))
-            }
-        }
-        if ((cleanStart != null || cleanEnd != null) && (cleanDate == null || parsedStart == null || parsedEnd == null)) {
-            return Result.failure(IllegalArgumentException("如果要排入课表，请同时填写完整的日期、开始时间和结束时间；或全部留空先放入「待安排」"))
-        }
-        if (parsedStart != null && parsedEnd != null && !parsedEnd.isAfter(parsedStart)) {
-            return Result.failure(IllegalArgumentException("结束时间必须晚于开始时间"))
-        }
+        val scheduleInput = SecondClassLogic.validateCampusActivityScheduleInput(
+            dateText = dateText,
+            startTimeText = startTimeText,
+            endTimeText = endTimeText
+        ).getOrElse { return Result.failure(it) }
+        val cleanDate = scheduleInput.date
+        val cleanStart = scheduleInput.startTime
+        val cleanEnd = scheduleInput.endTime
         val creditsScaled = if (expectedCreditsText.isBlank()) {
             0
         } else {
@@ -1557,29 +1548,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-    suspend fun importPortalExams(imported: List<ExamEntity>): Result<Int> = withContext(Dispatchers.Default) {
-        runCatching {
-            val existing = repository.exams.first()
-            val seenKeys = existing.map { "${it.title.trim()}_${it.date}_${it.startTime}" }.toSet()
-            val toSave = imported.filter { "${it.title.trim()}_${it.date}_${it.startTime}" !in seenKeys }
-            if (toSave.isNotEmpty()) {
-                repository.saveExams(toSave)
-            }
-            toSave.size
+    suspend fun importPortalExams(imported: List<ExamEntity>): Result<CampusLogic.PortalExamMergeResult> =
+        withContext(Dispatchers.Default) {
+            runCatching { repository.importPortalExams(imported) }
         }
-    }
 
-    suspend fun importPortalGrades(imported: List<GradeEntity>): Result<Int> = withContext(Dispatchers.Default) {
-        runCatching {
-            val existing = repository.grades.first()
-            val existingByKey = existing.associateBy { "${it.name.trim()}_${it.semester.trim()}" }
-            val merged = imported.map { incoming ->
-                val prev = existingByKey["${incoming.name.trim()}_${incoming.semester.trim()}"]
-                if (prev != null) incoming.copy(id = prev.id, includedInGpa = prev.includedInGpa) else incoming
-            }
-            repository.saveGrades(merged)
-            merged.size
+    suspend fun importPortalGrades(imported: List<GradeEntity>): Result<Int> =
+        withContext(Dispatchers.Default) {
+            runCatching { repository.importPortalGrades(imported) }
         }
-    }
 
 }

@@ -1071,6 +1071,52 @@ object SitJsScripts {
         targetLabels = listOf("教务系统", "正方教务", "本科教务", "本科生教务", "教务管理系统", "教务管理")
     )
 
+    private val secondClassStudentIdExtractor = """
+        function extractStudentId(lines) {
+            var cleaned = [];
+            for (var c = 0; c < lines.length; c++) {
+                var text = String(lines[c] || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+                if (text) cleaned.push(text);
+            }
+            var idOnly = /^[（(]?(\d{8,12})[）)]?${'$'}/;
+            for (var i = 0; i < cleaned.length; i++) {
+                var line = cleaned[i];
+                var labeled = line.match(/(?:^|[\s，,;；|])学号\s*[:：]?\s*(\d{8,12})(?!\d)/);
+                if (labeled) return labeled[1];
+                if (/^学号\s*[:：]?${'$'}/.test(line)) {
+                    var next = (cleaned[i + 1] || '').match(idOnly);
+                    if (next) return next[1];
+                }
+            }
+
+            var controls = ['全选', '导出', '重置条件', '第二课堂学分情况'];
+            for (var i = 0; i < cleaned.length; i++) {
+                var candidate = '';
+                var header = cleaned[i].match(/^([^\d:：]{2,24}?)\s*[（(]?(\d{8,12})[）)]?${'$'}/);
+                if (header && controls.indexOf(header[1].trim()) < 0) {
+                    candidate = header[2];
+                } else {
+                    var previous = cleaned[i - 1] || '';
+                    if (/^[^\d:：]{2,24}${'$'}/.test(previous) && controls.indexOf(previous) < 0) {
+                        var splitMatch = cleaned[i].match(idOnly);
+                        if (splitMatch) candidate = splitMatch[1];
+                    }
+                }
+                if (!candidate) continue;
+
+                var fields = new Set();
+                for (var j = i + 1; j <= Math.min(cleaned.length - 1, i + 12); j++) {
+                    var field = cleaned[j].match(/^(年\s*级|学\s*院|专\s*业|班\s*级)\s*(?:[:：]|${'$'})/);
+                    if (field) fields.add(field[1].replace(/\s+/g, ''));
+                }
+                if (fields.size >= 2 && (fields.has('年级') || fields.has('专业') || fields.has('班级'))) {
+                    return candidate;
+                }
+            }
+            return '';
+        }
+    """.trimIndent().prependIndent("            ")
+
     /**
      * Extracts the school-certified second-class credit summary from
      * `https://xg.sit.edu.cn/dektxf/xfqktj` by checking strict origin + route path
@@ -1078,6 +1124,7 @@ object SitJsScripts {
      */
     val fetchSecondClassSummaryAsync: String = """
         (function() {
+$secondClassStudentIdExtractor
             if (window.location.origin !== 'https://xg.sit.edu.cn') {
                 window.KeJianBridge.onError('second_class_summary', '请先打开「学工系统」并进入「第二课堂学分情况」页后再同步');
                 return;
@@ -1091,7 +1138,6 @@ object SitJsScripts {
                 var bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
                 var rawLines = bodyText.split(/\r?\n/).map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
                 var fields = {};
-                var studentId = '';
                 for (var i = 0; i < rawLines.length; i++) {
                     var line = rawLines[i];
                     var colonIdx = line.indexOf('：');
@@ -1109,12 +1155,6 @@ object SitJsScripts {
                             fields[k] = v;
                         }
                     }
-                    if (!studentId) {
-                        var idMatch = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
-                        if (idMatch && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) {
-                            studentId = idMatch[1];
-                        }
-                    }
                 }
                 if (Object.keys(fields).length === 0) {
                     var cells = document.querySelectorAll('table tr');
@@ -1130,7 +1170,7 @@ object SitJsScripts {
                 window.KeJianBridge.onResult('second_class_summary', JSON.stringify({
                     routePath: pathname,
                     pageTitle: document.title || '',
-                    studentId: studentId,
+                    studentId: extractStudentId(rawLines),
                     fields: fields,
                     lines: rawLines.slice(0, 120)
                 }));
@@ -1145,6 +1185,7 @@ object SitJsScripts {
      */
     val fetchSecondClassRecordsAsync: String = """
         (function() {
+$secondClassStudentIdExtractor
             if (window.location.origin !== 'https://xg.sit.edu.cn') {
                 window.KeJianBridge.onError('second_class_records', '请先打开学工系统「认定明细」页后再同步');
                 return;
@@ -1157,7 +1198,6 @@ object SitJsScripts {
             try {
                 var bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
                 var rawLines = bodyText.split(/\r?\n/).map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
-                var studentId = '';
                 var items = [];
                 var current = null;
                 function flush() {
@@ -1168,10 +1208,6 @@ object SitJsScripts {
                 }
                 for (var i = 0; i < rawLines.length; i++) {
                     var line = rawLines[i];
-                    if (!studentId) {
-                        var idM = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
-                        if (idM && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) studentId = idM[1];
-                    }
                     var sep = line.indexOf('：');
                     if (sep < 0) sep = line.indexOf(':');
                     if (sep > 0) {
@@ -1183,8 +1219,9 @@ object SitJsScripts {
                         if (!current) current = {};
                         if (!v && i + 1 < rawLines.length) {
                             var nxt = rawLines[i + 1];
-                            if (nxt.indexOf('：') < 0 && nxt.indexOf(':') < 0) {
+                            if (nxt.indexOf('：') < 0 && nxt.indexOf(':') < 0 && nxt !== '查看') {
                                 v = nxt;
+                                i++;
                             }
                         }
                         if (k && v) {
@@ -1192,6 +1229,7 @@ object SitJsScripts {
                                 var cont = rawLines[i + 1];
                                 if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') {
                                     v = v + cont;
+                                    i++;
                                 }
                             }
                             current[k] = v;
@@ -1208,7 +1246,7 @@ object SitJsScripts {
                 var status = (reportedTotal != null && items.length < reportedTotal) || hasMore ? 'PARTIAL' : 'COMPLETE';
                 window.KeJianBridge.onResult('second_class_records', JSON.stringify({
                     routePath: pathname,
-                    studentId: studentId,
+                    studentId: extractStudentId(rawLines),
                     status: status,
                     reportedTotal: reportedTotal,
                     items: items
@@ -1225,6 +1263,7 @@ object SitJsScripts {
      */
     val fetchAppliedActivitiesAsync: String = """
         (function() {
+$secondClassStudentIdExtractor
             if (window.location.origin !== 'https://xg.sit.edu.cn') {
                 window.KeJianBridge.onError('campus_activities', '请先打开学工系统「报名结果查询」页后再同步');
                 return;
@@ -1237,7 +1276,6 @@ object SitJsScripts {
             try {
                 var bodyText = (document.body && (document.body.innerText || document.body.textContent)) || '';
                 var rawLines = bodyText.split(/\r?\n/).map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; });
-                var studentId = '';
                 var detailObj = null;
                 var detailKeys = ['活动名称', '主办方', '活动时间', '活动地点', '学分大类', '学分类别', '所属项目', '审核状态', '学年', '学期'];
                 var detailIdx = rawLines.indexOf('活动信息');
@@ -1270,10 +1308,6 @@ object SitJsScripts {
                 for (var i = 0; i < rawLines.length; i++) {
                     var line = rawLines[i];
                     if (line === '活动信息') break;
-                    if (!studentId) {
-                        var idM = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
-                        if (idM && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) studentId = idM[1];
-                    }
                     var sep = line.indexOf('：');
                     if (sep < 0) sep = line.indexOf(':');
                     if (sep > 0) {
@@ -1310,7 +1344,7 @@ object SitJsScripts {
                 var hasMore = bodyText.indexOf('加载更多') >= 0 || bodyText.indexOf('下一页') >= 0;
                 window.KeJianBridge.onResult('campus_activities', JSON.stringify({
                     routePath: pathname,
-                    studentId: studentId,
+                    studentId: extractStudentId(detailIdx < 0 ? rawLines : rawLines.slice(0, detailIdx)),
                     status: hasMore ? 'PARTIAL' : 'COMPLETE',
                     hasDetailPopup: detailObj != null,
                     items: items
@@ -1329,6 +1363,7 @@ object SitJsScripts {
      */
     val fetchSecondClassAllAsync: String = """
         (function() {
+$secondClassStudentIdExtractor
             if (window.location.origin !== 'https://xg.sit.edu.cn') {
                 window.KeJianBridge.onError('second_class_all', '请先打开「学工系统」并完成登录后再点同步');
                 return;
@@ -1346,14 +1381,6 @@ object SitJsScripts {
                     text: txt,
                     lines: txt.split(/\r?\n/).map(function(s) { return s.trim(); }).filter(function(s) { return s.length > 0; })
                 };
-            }
-            function extractStudentId(lines) {
-                for (var i = 0; i < lines.length; i++) {
-                    var line = lines[i];
-                    var m = line.match(/学号[:：\s]*(\d{8,12})(?!\d)/);
-                    if (m && line.indexOf('班级') < 0 && line.indexOf('年级') < 0) return m[1];
-                }
-                return '';
             }
             function parseSummaryDoc(doc) {
                 var r = readLines(doc);
@@ -1395,13 +1422,17 @@ object SitJsScripts {
                         var v = line.substring(sep + 1).trim();
                         if (k === '项目名称' || (k === '活动名称' && current && current['活动名称'])) flush();
                         if (!current) current = {};
-                        if (!v && i + 1 < r.lines.length && r.lines[i + 1].indexOf('：') < 0 && r.lines[i + 1].indexOf(':') < 0) {
+                        if (!v && i + 1 < r.lines.length && r.lines[i + 1].indexOf('：') < 0 && r.lines[i + 1].indexOf(':') < 0 && r.lines[i + 1] !== '查看') {
                             v = r.lines[i + 1];
+                            i++;
                         }
                         if (k && v) {
                             if (k === '活动名称' && i + 1 < r.lines.length) {
                                 var cont = r.lines[i + 1];
-                                if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') v = v + cont;
+                                if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') {
+                                    v = v + cont;
+                                    i++;
+                                }
                             }
                             current[k] = v;
                         }
@@ -1657,21 +1688,30 @@ object SitJsScripts {
                         if (!current) current = {};
                         if (k === '活动名称' && i + 1 < r.lines.length) {
                             var cont = r.lines[i + 1];
-                            if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') v = v + cont;
+                            if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') {
+                                v = v + cont;
+                                i++;
+                            }
                         }
                         if (k && v) current[k] = v;
                         if (k === '创建时间') flush();
                     }
                 }
                 flush();
+                var detailIdx = r.lines.indexOf('活动信息');
+                var headerLines = detailIdx < 0 ? r.lines : r.lines.slice(0, detailIdx);
                 return {
                     routePath: doc.location.pathname,
-                    studentId: extractStudentId(r.lines),
-                    status: (r.text.indexOf('加载更多') >= 0 || r.text.indexOf('下一页') >= 0) ? 'PARTIAL' : 'COMPLETE',
+                    studentId: extractStudentId(headerLines),
+                    status: findEnabledNextControl(doc) ? 'PARTIAL' : 'COMPLETE',
                     items: items
                 };
             }
             async function enrichActivitiesWithDetails(doc, actPayload, deadlineMs) {
+                if (readLines(doc).lines.indexOf('活动信息') >= 0) {
+                    closeDetailPopup(doc);
+                    await sleep(180);
+                }
                 var viewBtns = [];
                 var candidates = doc.querySelectorAll('a, button, span, div');
                 for (var i = 0; i < candidates.length; i++) {
@@ -1799,7 +1839,8 @@ object SitJsScripts {
                         activities = await enrichActivitiesWithDetails(actRes.doc, activities, globalDeadline - 1000);
                     }
 
-                    var sid = (summary && summary.studentId) || (records && records.studentId) || (activities && activities.studentId) || '';
+                    var sid = (summary && summary.studentId) || (records && records.studentId) ||
+                        (activities && activities.studentId) || extractStudentId(readLines(document).lines) || '';
                     window.KeJianBridge.onResult('second_class_all', JSON.stringify({
                         studentId: sid,
                         summary: summary,

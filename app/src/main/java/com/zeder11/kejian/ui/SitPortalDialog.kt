@@ -346,7 +346,10 @@ fun SitPortalDialog(
             failEarly(
                 when (kind) {
                     "ecard" -> "请先打开电子校园卡并完成登录"
+                    "second_class_all" -> "请先打开学工系统「第二课堂」页面"
                     "second_class_summary" -> "请先打开学工系统「第二课堂学分情况」页面"
+                    "second_class_records" -> "请先打开学工系统「认定明细」页面"
+                    "campus_activities" -> "请先打开学工系统「已报名活动」页面"
                     else -> "请先打开正方教务页面"
                 }
             )
@@ -354,17 +357,21 @@ fun SitPortalDialog(
         }
         if (kind in setOf("second_class_all", "second_class_summary", "second_class_records", "campus_activities")) {
             val capturedUrl = view.url
-            fun abortGuidedSyncIfStuck() {
+            fun abortGuidedSyncIfStuck(reason: String? = null) {
                 if (guidedAttemptId != null && !guidedDisposed &&
                     guidedState.attemptId == guidedAttemptId &&
                     guidedState.phase == GuidedSyncPhase.SYNCING
                 ) {
-                    guidedState = guidedState.copy(phase = GuidedSyncPhase.CONNECTING, autoTriggeredAttemptId = null)
+                    guidedState = if (reason != null) {
+                        GuidedPortalSyncReducer.onSyncFailed(guidedState, guidedAttemptId, reason)
+                    } else {
+                        guidedState.copy(phase = GuidedSyncPhase.CONNECTING, autoTriggeredAttemptId = null)
+                    }
                 }
             }
             scope.launch {
                 val epoch = runCatching { latestViewModel.readSecondClassSyncEpoch() }.getOrNull() ?: run {
-                    abortGuidedSyncIfStuck()
+                    abortGuidedSyncIfStuck("读取本地同步状态失败，请重试")
                     return@launch
                 }
                 if (guidedDisposed) return@launch
@@ -400,17 +407,21 @@ fun SitPortalDialog(
                 pendingAutoSync?.let(view::removeCallbacks)
                 pendingAutoSync = null
             }
-            fun abortGuidedSyncIfStuck() {
+            fun abortGuidedSyncIfStuck(reason: String? = null) {
                 if (guidedAttemptId != null && !guidedDisposed &&
                     guidedState.attemptId == guidedAttemptId &&
                     guidedState.phase == GuidedSyncPhase.SYNCING
                 ) {
-                    guidedState = guidedState.copy(phase = GuidedSyncPhase.CONNECTING, autoTriggeredAttemptId = null)
+                    guidedState = if (reason != null) {
+                        GuidedPortalSyncReducer.onSyncFailed(guidedState, guidedAttemptId, reason)
+                    } else {
+                        guidedState.copy(phase = GuidedSyncPhase.CONNECTING, autoTriggeredAttemptId = null)
+                    }
                 }
             }
             scope.launch {
                 val epoch = runCatching { latestViewModel.readEcardSessionEpoch() }.getOrNull() ?: run {
-                    abortGuidedSyncIfStuck()
+                    abortGuidedSyncIfStuck("读取校园卡会话状态失败，请重试")
                     return@launch
                 }
                 if (guidedDisposed) return@launch
@@ -608,6 +619,35 @@ fun SitPortalDialog(
         pendingScheduleSemesterLabel = null
         guidedState = GuidedPortalSyncReducer.startNewAttempt(guidedState, task)
         navigateTo(task.entryUrl)
+    }
+
+    LaunchedEffect(
+        activeGuidedTask,
+        guidedOverlayVisible,
+        guidedState.phase,
+        guidedState.attemptId,
+        guidedState.autoTriggeredAttemptId,
+        currentUrl,
+        isLoading,
+        networkErrorHost
+    ) {
+        val task = activeGuidedTask ?: return@LaunchedEffect
+        val wv = webViewHolder.value ?: return@LaunchedEffect
+        if (!guidedOverlayVisible ||
+            isLoading ||
+            networkErrorHost != null ||
+            guidedState.phase != GuidedSyncPhase.CONNECTING ||
+            activeRequest != null ||
+            pendingGuidedSync != null
+        ) {
+            return@LaunchedEffect
+        }
+        val liveUrl = wv.url ?: currentUrl
+        if (GuidedPortalSyncReducer.shouldAutoTriggerSync(guidedState, liveUrl, isLoading, networkErrorHost, canSync, task)) {
+            scheduleGuidedSync(wv, liveUrl)
+        } else if (task.usesPortalHop && GuidedPortalSyncReducer.isPortalHop(liveUrl)) {
+            maybeAutoHopPortal(wv, liveUrl)
+        }
     }
 
     DisposableEffect(lifecycle) {
@@ -1041,8 +1081,17 @@ fun SitPortalDialog(
                                         val parsed = SitPortalParser.parseZhengfangExamsJson(payload, latestState.courses)
                                         parsed.onSuccess { list ->
                                             scope.launch {
-                                                latestViewModel.importPortalExams(list).onSuccess { count ->
-                                                    latestMessage(if (count > 0) "已导入 $count 场新考试并更新提醒" else "考试安排已是最新（匹配 ${list.size} 场）")
+                                                latestViewModel.importPortalExams(list).onSuccess { mergeRes ->
+                                                    val msg = when {
+                                                        mergeRes.addedCount > 0 && mergeRes.updatedCount > 0 ->
+                                                            "已导入 ${mergeRes.addedCount} 场新考试并更新 ${mergeRes.updatedCount} 场安排"
+                                                        mergeRes.addedCount > 0 ->
+                                                            "已导入 ${mergeRes.addedCount} 场新考试并更新提醒"
+                                                        mergeRes.updatedCount > 0 ->
+                                                            "已更新 ${mergeRes.updatedCount} 场考试安排（匹配 ${list.size} 场）"
+                                                        else -> "考试安排已是最新（匹配 ${list.size} 场）"
+                                                    }
+                                                    latestMessage(msg)
                                                 }.onFailure { err ->
                                                     latestMessage(err.message ?: "写入考试安排失败，请重试")
                                                 }
@@ -1212,12 +1261,21 @@ fun SitPortalDialog(
                                                             GuidedSectionRow("考试安排", SecondClassSyncStatus.EMPTY, "暂无考试安排（0 场）")
                                                         } else {
                                                             latestViewModel.importPortalExams(list).fold(
-                                                                onSuccess = { added ->
+                                                                onSuccess = { mergeRes ->
                                                                     val partialNote = if (bundle.examsPartial) "（接口存在后续页）" else ""
+                                                                    val detail = when {
+                                                                        mergeRes.addedCount > 0 && mergeRes.updatedCount > 0 ->
+                                                                            "共 ${list.size} 场，新增 ${mergeRes.addedCount} 场、更新 ${mergeRes.updatedCount} 场"
+                                                                        mergeRes.addedCount > 0 ->
+                                                                            "共 ${list.size} 场，新增 ${mergeRes.addedCount} 场并更新提醒"
+                                                                        mergeRes.updatedCount > 0 ->
+                                                                            "共 ${list.size} 场，更新 ${mergeRes.updatedCount} 场考试信息"
+                                                                        else -> "共 ${list.size} 场，已是最新"
+                                                                    }
                                                                     GuidedSectionRow(
                                                                         "考试安排",
                                                                         if (bundle.examsPartial) SecondClassSyncStatus.PARTIAL else SecondClassSyncStatus.COMPLETE,
-                                                                        (if (added > 0) "共 ${list.size} 场，新增 $added 场并更新提醒" else "共 ${list.size} 场，已是最新") + partialNote
+                                                                        detail + partialNote
                                                                     )
                                                                 },
                                                                 onFailure = { err ->
@@ -1787,15 +1845,21 @@ fun SitPortalDialog(
                     PortalSyncBar(currentUrl, canSync, isLoading, pageFailed = networkErrorHost != null) { action ->
                         webViewHolder.value?.let { wv ->
                             if (isGuidedMode && activeGuidedTask != null) {
-                                cancelGuidedInFlight(wv)
+                                val matchingTask = action.kind == activeGuidedTask.syncKind
+                                val interruptingSync = guidedState.phase == GuidedSyncPhase.SYNCING
+                                if (matchingTask || interruptingSync) {
+                                    cancelGuidedInFlight(wv)
+                                }
                                 recoveryGuard = PortalRecoveryGuardState()
-                                val fresh = GuidedPortalSyncReducer.startNewAttempt(guidedState, activeGuidedTask)
-                                if (action.kind == activeGuidedTask.syncKind) {
-                                    val started = GuidedPortalSyncReducer.markAutoSyncStarted(fresh, activeGuidedTask)
-                                    guidedState = started
-                                    startSync(wv, action.kind, activeGuidedTask.script(), guidedAttemptId = started.attemptId)
+                                val nextGuided = GuidedPortalSyncReducer.onManualBarAction(
+                                    guidedState,
+                                    activeGuidedTask,
+                                    action.kind
+                                )
+                                guidedState = nextGuided
+                                if (matchingTask) {
+                                    startSync(wv, action.kind, activeGuidedTask.script(), guidedAttemptId = nextGuided.attemptId)
                                 } else {
-                                    guidedState = fresh.copy(manualWebMode = true)
                                     startSync(wv, action.kind, action.script())
                                 }
                             } else {
@@ -2071,10 +2135,12 @@ fun SitPortalDialog(
                     TextButton(enabled = !importing, onClick = {
                         val target = parsed
                         val withOnline = includeOnline
-                        pendingSchedule = null
+                        importing = true
                         scope.launch {
                             val res = viewModel.importPortalSchedule(target, replaceAll = false, includeOnlineCandidates = withOnline)
+                            importing = false
                             res.onSuccess { count ->
+                                pendingSchedule = null
                                 if (isGuidedMode) {
                                     guidedParsedSchedule = null
                                     val prev = guidedState.result

@@ -693,6 +693,42 @@ object ScheduleLogic {
             .sortedWith(compareBy({ it.startTime.orEmpty() }, { it.endTime.orEmpty() }, { it.title }))
     }
 
+    /** Returns the ongoing or earliest upcoming scheduled campus activity on [today] relative to [now]. */
+    fun focusCampusActivity(
+        activitiesForDay: List<CampusActivityEntity>,
+        today: LocalDate,
+        now: LocalDateTime
+    ): CampusActivityEntity? {
+        for (act in activitiesForDay) {
+            if (!SecondClassLogic.isSchedulable(act)) continue
+            val win = SecondClassLogic.parseActivityWindow(act) ?: continue
+            if (win.date != today) continue
+            if (win.end.atDate(today).isAfter(now)) return act
+        }
+        return null
+    }
+
+    /**
+     * Returns true when [activityFocus] should be surfaced ahead of [classFocus] on Focus widget/cards
+     * (either there is no remaining class, or the activity has already started / starts strictly before
+     * an upcoming class that has not started yet).
+     */
+    fun shouldPreferCampusActivityOverClass(
+        classFocus: ClassOccurrence?,
+        activityFocus: CampusActivityEntity?,
+        today: LocalDate,
+        now: LocalDateTime
+    ): Boolean {
+        val act = activityFocus ?: return false
+        val win = SecondClassLogic.parseActivityWindow(act) ?: return false
+        if (win.date != today || !win.end.atDate(today).isAfter(now)) return false
+        val cls = classFocus ?: return true
+        val classStart = cls.start.atDate(today)
+        if (!now.isBefore(classStart)) return false
+        val actStart = win.start.atDate(today)
+        return !now.isBefore(actStart) || actStart.isBefore(classStart)
+    }
+
     /**
      * Checks time conflicts for a single-date [activity] against actual post-override classes,
      * exams, and other scheduled activities on the same date.

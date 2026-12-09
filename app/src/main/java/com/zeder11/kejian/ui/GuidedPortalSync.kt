@@ -435,6 +435,19 @@ internal object GuidedPortalSyncReducer {
     fun toggleManualWebMode(state: GuidedSyncState, showWeb: Boolean): GuidedSyncState =
         state.copy(manualWebMode = showWeb)
 
+    fun onManualBarAction(
+        state: GuidedSyncState,
+        task: GuidedPortalTask,
+        actionKind: String
+    ): GuidedSyncState =
+        if (actionKind == task.syncKind) {
+            markAutoSyncStarted(startNewAttempt(state, task), task)
+        } else if (state.phase == GuidedSyncPhase.SYNCING) {
+            startNewAttempt(state, task).copy(manualWebMode = true)
+        } else {
+            state.copy(manualWebMode = true)
+        }
+
     fun buildSecondClassGuidedResult(
         parsed: ParsedSecondClassAll,
         batch: ScheduleRepository.SecondClassBatchSyncOutcome

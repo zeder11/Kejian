@@ -4,6 +4,7 @@ import com.zeder11.kejian.data.CampusProfile
 import com.zeder11.kejian.data.CardRecordEntity
 import com.zeder11.kejian.data.CardRecordType
 import com.zeder11.kejian.data.ElectricityReadingEntity
+import com.zeder11.kejian.data.ExamEntity
 import com.zeder11.kejian.data.GpaScale
 import com.zeder11.kejian.data.GradeEntity
 import com.zeder11.kejian.sit.EcardFetchStatus
@@ -263,6 +264,18 @@ object CampusLogic {
         val accountSwitched: Boolean
     )
 
+    data class ManualCampusProfileResolution(
+        val profile: CampusProfile,
+        val clearEcardAccountData: Boolean,
+        val clearEcardSession: Boolean
+    )
+
+    data class PortalExamMergeResult(
+        val toUpsert: List<ExamEntity>,
+        val addedCount: Int,
+        val updatedCount: Int
+    )
+
     internal fun resetEcardProfile(profile: CampusProfile, studentId: String): CampusProfile = profile.copy(
         studentId = studentId,
         cardNumber = "",
@@ -274,6 +287,39 @@ object CampusLogic {
         dormRoomLabel = ""
     )
 
+    fun resolveManualProfileSave(
+        stored: CampusProfile,
+        incoming: CampusProfile,
+        sessionStudentId: String,
+        sessionRoomStudentId: String
+    ): ManualCampusProfileResolution {
+        val cleanIncomingDorm = incoming.dormRoomLabel.trim()
+        val normalized = incoming.copy(
+            studentId = incoming.studentId.trim(),
+            dormRoomLabel = cleanIncomingDorm,
+            alipayTopUpUrl = incoming.alipayTopUpUrl.trim()
+        )
+        val oldId = stored.studentId.trim()
+        val newId = normalized.studentId
+        val sessionOwner = sessionStudentId.trim().ifBlank { sessionRoomStudentId.trim() }
+        val switchedNonBlank = newId.isNotBlank() &&
+            ((oldId.isNotBlank() && oldId != newId) || (sessionOwner.isNotBlank() && sessionOwner != newId))
+        val clearedExisting = newId.isBlank() && (oldId.isNotBlank() || sessionOwner.isNotBlank())
+        if (switchedNonBlank || clearedExisting) {
+            val keptDorm = if (cleanIncomingDorm != stored.dormRoomLabel.trim()) cleanIncomingDorm else ""
+            return ManualCampusProfileResolution(
+                profile = resetEcardProfile(normalized, newId).copy(dormRoomLabel = keptDorm),
+                clearEcardAccountData = true,
+                clearEcardSession = true
+            )
+        }
+        return ManualCampusProfileResolution(
+            profile = normalized,
+            clearEcardAccountData = false,
+            clearEcardSession = false
+        )
+    }
+
     fun mergeEcardSyncProfile(
         current: CampusProfile,
         cleanStudentId: String,
@@ -283,7 +329,9 @@ object CampusLogic {
         cleanRoom: String,
         syncedKwh: Double?,
         sections: EcardSyncSections?,
-        hasBoundRoomParams: Boolean = false
+        hasBoundRoomParams: Boolean = false,
+        roomBindingChanged: Boolean = false,
+        previousBoundRoomName: String = ""
     ): EcardProfileMergeResult {
         val accountSwitched = cleanStudentId.isNotBlank() &&
             current.studentId.isNotBlank() &&
@@ -326,6 +374,18 @@ object CampusLogic {
             if (!balanceSynced && uniqueNewRecordCount > 0) "余额未更新" else ""
         }
 
+        val currentDorm = base.dormRoomLabel.trim()
+        val prevBound = previousBoundRoomName.trim()
+        val resolvedDorm = if (cleanRoom.isNotBlank()) {
+            if (currentDorm.isBlank() || roomBindingChanged || (prevBound.isNotBlank() && currentDorm == prevBound)) {
+                cleanRoom
+            } else {
+                base.dormRoomLabel
+            }
+        } else {
+            base.dormRoomLabel
+        }
+
         val updatedProfile = base.copy(
             studentId = base.studentId.ifBlank { cleanStudentId },
             cardBalance = nextBalance ?: base.cardBalance,
@@ -333,9 +393,79 @@ object CampusLogic {
             billsLastUpdated = nextBillsUpdated,
             electricityLastUpdated = nextElectricityUpdated,
             lastSyncIncompleteHint = incompleteHint,
-            dormRoomLabel = if (cleanRoom.isNotBlank()) base.dormRoomLabel.ifBlank { cleanRoom } else base.dormRoomLabel
+            dormRoomLabel = resolvedDorm
         )
         return EcardProfileMergeResult(updatedProfile, accountSwitched)
+    }
+
+    fun mergePortalGrades(
+        existing: List<GradeEntity>,
+        imported: List<GradeEntity>
+    ): List<GradeEntity> {
+        fun keyOf(grade: GradeEntity): String =
+            "${grade.name.trim()}|${grade.semester.trim()}|${grade.examType.trim().ifBlank { "正常考试" }}"
+
+        val dedupedIncoming = linkedMapOf<String, GradeEntity>()
+        for (item in imported) {
+            dedupedIncoming[keyOf(item)] = item
+        }
+        val pool = existing.groupBy { keyOf(it) }
+            .mapValues { ArrayDeque(it.value) }
+        return dedupedIncoming.entries.map { (key, incoming) ->
+            val prev = pool[key]?.removeFirstOrNull()
+            if (prev != null) incoming.copy(id = prev.id, includedInGpa = prev.includedInGpa) else incoming
+        }
+    }
+
+    fun mergePortalExams(
+        existing: List<ExamEntity>,
+        imported: List<ExamEntity>
+    ): PortalExamMergeResult {
+        fun keyOf(exam: ExamEntity): String =
+            "${exam.title.trim()}|${exam.date.trim()}|${exam.startTime.trim()}"
+
+        val dedupedIncoming = linkedMapOf<String, ExamEntity>()
+        for (item in imported) {
+            val key = keyOf(item)
+            val prev = dedupedIncoming[key]
+            dedupedIncoming[key] = if (prev == null) {
+                item
+            } else {
+                prev.copy(
+                    courseId = item.courseId ?: prev.courseId,
+                    endTime = item.endTime.ifBlank { prev.endTime },
+                    location = item.location.ifBlank { prev.location },
+                    note = item.note.ifBlank { prev.note }
+                )
+            }
+        }
+        val existingByKey = existing.associateBy { keyOf(it) }
+        val toUpsert = mutableListOf<ExamEntity>()
+        var addedCount = 0
+        var updatedCount = 0
+        for ((key, incoming) in dedupedIncoming) {
+            val prev = existingByKey[key]
+            if (prev == null) {
+                toUpsert += incoming
+                addedCount++
+            } else {
+                val merged = prev.copy(
+                    courseId = incoming.courseId ?: prev.courseId,
+                    endTime = incoming.endTime.ifBlank { prev.endTime },
+                    location = incoming.location.ifBlank { prev.location },
+                    note = incoming.note.ifBlank { prev.note }
+                )
+                if (merged != prev) {
+                    toUpsert += merged
+                    updatedCount++
+                }
+            }
+        }
+        return PortalExamMergeResult(
+            toUpsert = toUpsert,
+            addedCount = addedCount,
+            updatedCount = updatedCount
+        )
     }
 
     private fun round2(v: Double): Double = Math.round(v * 100.0) / 100.0

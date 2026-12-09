@@ -401,13 +401,24 @@ fun CampusScreen(
                 val cardAlpha = LocalCardAlpha.current
                 Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = cardAlpha), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val latest = electricitySummary.latest
+                        val syncedRoomLabel = latest?.roomLabel?.trim().orEmpty()
+                        val configuredRoomLabel = profile.dormRoomLabel.trim()
+                        val dormHeadline = when {
+                            configuredRoomLabel.isBlank() && syncedRoomLabel.isBlank() ->
+                                "未绑定宿舍 · 同步一卡通可自动获取，或点设置填写"
+                            configuredRoomLabel.isBlank() -> syncedRoomLabel
+                            syncedRoomLabel.isNotBlank() && latest?.note == "电子校园卡同步" && syncedRoomLabel != configuredRoomLabel ->
+                                "$syncedRoomLabel · 配置：$configuredRoomLabel"
+                            else -> configuredRoomLabel
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                             Spacer(Modifier.width(6.dp))
                             Column(Modifier.weight(1f)) {
                                 Text("宿舍电费看板", style = MaterialTheme.typography.titleLarge)
                                 Text(
-                                    profile.dormRoomLabel.ifBlank { "未绑定宿舍 · 同步一卡通可自动获取，或点设置填写" },
+                                    dormHeadline,
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -415,7 +426,6 @@ fun CampusScreen(
                             TextButton(onClick = { showConfigDialog = true }) { Text("设置") }
                         }
 
-                        val latest = electricitySummary.latest
                         if (latest == null) {
                             Text(
                                 "暂无电表记录。点击上方「同步」或下方「宿舍充电费」登录后，会自动同步绑定寝室余电。",

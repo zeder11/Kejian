@@ -44,6 +44,7 @@ class WeekGridWidgetProvider : AppWidgetProvider() {
             val dayOverrides = dao.getDayOverridesOnce()
             val sessionExceptions = dao.getSessionExceptionsOnce()
             val exams = dao.getExamsOnce()
+            val campusActivities = dao.getCampusActivitiesOnce()
             val settings = app.repository.currentSettings()
             val appearance = app.repository.currentAppearanceSettings()
             val theme = WidgetAppearanceHelper.resolveTheme(context, appearance)
@@ -56,6 +57,10 @@ class WeekGridWidgetProvider : AppWidgetProvider() {
             val displayWeek = rawWeek.coerceIn(1, settings.totalWeeks.coerceAtLeast(1))
             val weekMonday = monday.plusWeeks((displayWeek - 1).toLong())
             val weekSunday = weekMonday.plusDays(6)
+            val weekDateStrings = (0L..6L).map { weekMonday.plusDays(it).toString() }.toSet()
+            val hasWeekActivities = campusActivities.any {
+                com.zeder11.kejian.logic.SecondClassLogic.isSchedulable(it) && it.date?.trim() in weekDateStrings
+            }
 
             val titleText = when {
                 rawWeek < 1 -> "未开学 · 预览第 1 周"
@@ -73,7 +78,7 @@ class WeekGridWidgetProvider : AppWidgetProvider() {
                 val heightDp = opts.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 260).coerceAtLeast(180)
                 val gridHeightDp = (heightDp - 44).coerceAtLeast(140)
 
-                val bmp = if (courses.isNotEmpty()) {
+                val bmp = if (courses.isNotEmpty() || hasWeekActivities) {
                     WeekGridWidgetRenderer.renderWeekGridBitmap(
                         widthDp = (widthDp - 22).coerceAtLeast(180),
                         heightDp = gridHeightDp,
@@ -85,6 +90,7 @@ class WeekGridWidgetProvider : AppWidgetProvider() {
                         dayOverrides = dayOverrides,
                         sessionExceptions = sessionExceptions,
                         exams = exams,
+                        campusActivities = campusActivities,
                         appearance = appearance,
                         theme = theme
                     )
