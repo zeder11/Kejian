@@ -4,7 +4,7 @@
 
 **专为上海应用技术大学（SIT）同学打造的纯本地、无广告 Android 原生课表与校园助手**
 
-![Version](https://img.shields.io/badge/Version-v1.0.1-174e4b)
+![Version](https://img.shields.io/badge/Version-v1.0.2-174e4b)
 ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-2e7d5b)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue)
@@ -50,7 +50,7 @@
 
 ## 安装与使用
 
-1. 从本仓库 Releases 下载 `KeJian-v1.0.1-release.apk`。支持 Android 8.0 及以上系统。[前往 Releases](https://github.com/zeder11/Kejian/releases)
+1. 从本仓库 Releases 下载 `KeJian-v1.0.2-release.apk`。支持 Android 8.0 及以上系统。[前往 Releases](https://github.com/zeder11/Kejian/releases)
 2. 如果你手机上此前已安装过同签名的旧版正式 APK，可直接覆盖升级；Debug 与 Release 签名不同，切换前请先在「我的 → 数据与备份」导出 JSON 备份。
 3. **校园网提示**：校内正方教务与学工系统受学校内网策略限制，离校使用时需先连接学校 **EasyConnect VPN**；统一身份认证或登录异常时，按引导提示点「查看网页」完成认证即可恢复同步。
 
@@ -77,7 +77,7 @@ cd Kejian
 - **语言与界面**：Kotlin 1.9 + Jetpack Compose (Material 3) + AndroidX Glance/AppWidget
 - **本地存储** Room（SQLite，schema v10 含迁移测试）和 Preferences DataStore
 - **网页托管同步**：Android WebView + `WebViewCompat.addWebMessageListener` + 原生 JS 桥接
-- **工程质量** `200+` 条 JVM 单元测试、Compose / Room 仪器测试和 Release Lint
+- **工程质量** `220+` 条 JVM 单元测试、Compose / Room 仪器测试和 Release Lint
 
 ## 隐私与免责声明
 
