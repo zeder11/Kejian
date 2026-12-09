@@ -22,6 +22,10 @@ import com.zeder11.kejian.sit.SecondClassSyncStatus
 import com.zeder11.kejian.sit.SitPortalParser
 import com.zeder11.kejian.ui.WeekScheduleImageExporter
 import com.zeder11.kejian.ui.WeekShareSnapshot
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -31,6 +35,83 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 
 class SecondClassLogicTest {
+
+    private fun summaryStudentId(vararg lines: String): String {
+        val payload = buildJsonObject {
+            put("routePath", "/dektxf/xfqktj")
+            putJsonArray("lines") {
+                lines.forEach { add(JsonPrimitive(it)) }
+                add(JsonPrimitive("第二课堂得分：6.15"))
+            }
+        }
+        return SitPortalParser.parseSecondClassSummaryJson(payload.toString()).getOrThrow().ownerStudentId
+    }
+
+    @Test
+    fun summaryIdentifiesStudentInInlineOrSplitProfileHeader() {
+        assertEquals(
+            "2500000109",
+            summaryStudentId("全选", "测试同学 2500000109", "年级：2025", "学院：示例学部", "专业：示例专业", "班级：25000001")
+        )
+        assertEquals(
+            "2500000109",
+            summaryStudentId("全选", "测试同学2500000109", "年级：2025", "学院：示例学部", "专业：示例专业", "班级：25000001")
+        )
+        assertEquals(
+            "2500000109",
+            summaryStudentId("测试同学\u200B2500000109", "年级 ： 2025", "学院 ： 示例学部")
+        )
+        assertEquals(
+            "2500000109",
+            summaryStudentId("测试同学(2500000109)", "年 级：", "2025", "学 院：", "示例学部")
+        )
+        assertEquals(
+            "2500000109",
+            summaryStudentId("测试同学", "2500000109", "年级", "2025", "专业", "示例专业")
+        )
+        assertEquals(
+            "2500000109",
+            summaryStudentId("测试同学", "(2500000109)", "学院：示例学部", "a", "b", "c", "d", "e", "f", "g", "h", "专业：示例专业")
+        )
+        assertEquals("2500000109", summaryStudentId("测试同学\u30002500000109", "学院:示例学部", "专业:示例专业"))
+    }
+
+    @Test
+    fun summaryPrefersExplicitStudentLabelEvenWithOtherFieldsOrOnSeparateLines() {
+        assertEquals("2500000109", summaryStudentId("姓名：测试 学号：2500000109 班级：25000001 年级：2025"))
+        assertEquals("2500000109", summaryStudentId("学号：", "2500000109"))
+        assertEquals(
+            "2500000109",
+            summaryStudentId("测试同学 2500000198", "学院：示例学部", "年级：2025", "姓名：测试；学号：2500000109")
+        )
+    }
+
+    @Test
+    fun summaryDoesNotUseUnrelatedNumbersOrAnUnanchoredProfileHeader() {
+        val rejected = listOf(
+            listOf("班级：25000001"),
+            listOf("活动名称：QQ 群 000000001"),
+            listOf("活动介绍：00000000001；活动编号 202612030001"),
+            listOf("创建时间：20261203"),
+            listOf("学号：0000000000001"),
+            listOf("学号：", "0000000000001"),
+            listOf("测试同学0000000000001", "年级：2025", "学院：示例学部", "专业：示例专业"),
+            listOf("测试活动 2500000109", "学院：示例学部", "活动名称：示例活动"),
+            listOf("测试活动 2500000109", "年级：2025", "年级：2025"),
+            listOf(
+                "测试同学 2500000109",
+                "学院：示例学部",
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k",
+                "专业：示例专业"
+            )
+        ) + listOf("全选", "导出", "重置条件", "第二课堂学分情况").flatMap { control ->
+            listOf(
+                listOf(control, "2500000109", "学院：示例学部", "年级：2025"),
+                listOf("$control 2500000109", "学院：示例学部", "年级：2025")
+            )
+        }
+        for (lines in rejected) assertEquals(lines.joinToString(" / "), "", summaryStudentId(*lines.toTypedArray()))
+    }
 
     @Test
     fun syncAddsNewlyScheduledOrApprovedActivitiesWithoutOverridingManuallyHiddenOnes() {
@@ -788,5 +869,32 @@ class SecondClassLogicTest {
         )
         assertEquals(1, grid.weekActivities.size)
         assertTrue(grid.hasAnyTags)
+    }
+
+    @Test
+    fun validateCampusActivityScheduleInput_rejectsPartialDateOrTimeCombinations() {
+        val blank = SecondClassLogic.validateCampusActivityScheduleInput("", " ", "").getOrThrow()
+        assertNull(blank.date)
+        assertNull(blank.startTime)
+        assertNull(blank.endTime)
+
+        val dateOnly = SecondClassLogic.validateCampusActivityScheduleInput("2026-12-10", "", "")
+        assertTrue(dateOnly.isFailure)
+        assertTrue(dateOnly.exceptionOrNull()?.message.orEmpty().contains("同时填写完整的日期、开始时间和结束时间"))
+
+        val timeOnly = SecondClassLogic.validateCampusActivityScheduleInput("", "14:00", "16:00")
+        assertTrue(timeOnly.isFailure)
+
+        val badOrder = SecondClassLogic.validateCampusActivityScheduleInput("2026-12-10", "16:00", "14:00")
+        assertTrue(badOrder.isFailure)
+        assertTrue(badOrder.exceptionOrNull()?.message.orEmpty().contains("结束时间必须晚于开始时间"))
+
+        val badDate = SecondClassLogic.validateCampusActivityScheduleInput("2026/12/10", "14:00", "16:00")
+        assertTrue(badDate.isFailure)
+
+        val full = SecondClassLogic.validateCampusActivityScheduleInput(" 2026-12-10 ", "14:00", "16:00").getOrThrow()
+        assertEquals("2026-12-10", full.date)
+        assertEquals("14:00", full.startTime)
+        assertEquals("16:00", full.endTime)
     }
 }

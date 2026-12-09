@@ -4,6 +4,7 @@ import com.zeder11.kejian.data.CampusProfile
 import com.zeder11.kejian.data.CardRecordEntity
 import com.zeder11.kejian.data.CardRecordType
 import com.zeder11.kejian.data.ElectricityReadingEntity
+import com.zeder11.kejian.data.ExamEntity
 import com.zeder11.kejian.data.GpaScale
 import com.zeder11.kejian.data.GradeEntity
 import com.zeder11.kejian.sit.EcardFetchStatus
@@ -258,5 +259,303 @@ class CampusLogicTest {
         assertEquals("2026-11-22T14:00", switched.profile.cardLastUpdated)
         assertEquals("", switched.profile.electricityLastUpdated)
         assertEquals("", switched.profile.lastSyncIncompleteHint)
+    }
+
+    @Test
+    fun mergeEcardSyncProfile_updatesDormRoomWhenReboundAndPreservesCustomAliasOtherwise() {
+        val base = CampusProfile(studentId = "2210400001", dormRoomLabel = "10号楼201")
+        val rebound = CampusLogic.mergeEcardSyncProfile(
+            current = base,
+            cleanStudentId = "2210400001",
+            nextBalance = 50.0,
+            uniqueNewRecordCount = 0,
+            syncedAt = "2026-12-09T10:00",
+            cleanRoom = "12号楼305",
+            syncedKwh = 44.5,
+            sections = null,
+            hasBoundRoomParams = true,
+            roomBindingChanged = true,
+            previousBoundRoomName = "10号楼201"
+        )
+        assertEquals("12号楼305", rebound.profile.dormRoomLabel)
+
+        val matchedOldName = CampusLogic.mergeEcardSyncProfile(
+            current = base,
+            cleanStudentId = "2210400001",
+            nextBalance = null,
+            uniqueNewRecordCount = 0,
+            syncedAt = "2026-12-09T10:05",
+            cleanRoom = "12号楼305",
+            syncedKwh = 44.5,
+            sections = null,
+            hasBoundRoomParams = true,
+            roomBindingChanged = false,
+            previousBoundRoomName = "10号楼201"
+        )
+        assertEquals("12号楼305", matchedOldName.profile.dormRoomLabel)
+
+        val customAliasProfile = base.copy(dormRoomLabel = "我的寝室")
+        val keptAlias = CampusLogic.mergeEcardSyncProfile(
+            current = customAliasProfile,
+            cleanStudentId = "2210400001",
+            nextBalance = null,
+            uniqueNewRecordCount = 0,
+            syncedAt = "2026-12-09T10:10",
+            cleanRoom = "10号楼201",
+            syncedKwh = 44.5,
+            sections = null,
+            hasBoundRoomParams = true,
+            roomBindingChanged = false,
+            previousBoundRoomName = "10号楼201"
+        )
+        assertEquals("我的寝室", keptAlias.profile.dormRoomLabel)
+    }
+
+    @Test
+    fun resolveManualProfileSave_resetsEcardDataOnAccountChangeOrClear() {
+        val stored = CampusProfile(
+            studentId = "2210400001",
+            cardBalance = 88.5,
+            cardLastUpdated = "2026-12-09T09:00",
+            dormRoomLabel = "10号楼201"
+        )
+
+        val unchanged = CampusLogic.resolveManualProfileSave(
+            stored = stored,
+            incoming = stored.copy(dormRoomLabel = "201", alipayTopUpUrl = " https://example.com "),
+            sessionStudentId = "2210400001",
+            sessionRoomStudentId = "2210400001"
+        )
+        assertFalse(unchanged.clearEcardAccountData)
+        assertFalse(unchanged.clearEcardSession)
+        assertEquals(88.5, unchanged.profile.cardBalance, 0.001)
+        assertEquals("https://example.com", unchanged.profile.alipayTopUpUrl)
+
+        val firstTimeFill = CampusLogic.resolveManualProfileSave(
+            stored = CampusProfile(studentId = "", dormRoomLabel = ""),
+            incoming = CampusProfile(studentId = "2210400001", dormRoomLabel = "10号楼201"),
+            sessionStudentId = "",
+            sessionRoomStudentId = ""
+        )
+        assertFalse(firstTimeFill.clearEcardAccountData)
+        assertFalse(firstTimeFill.clearEcardSession)
+
+        val switchedKeepNewDorm = CampusLogic.resolveManualProfileSave(
+            stored = stored,
+            incoming = stored.copy(studentId = "2510724999", dormRoomLabel = "12号楼305"),
+            sessionStudentId = "2210400001",
+            sessionRoomStudentId = "2210400001"
+        )
+        assertTrue(switchedKeepNewDorm.clearEcardAccountData)
+        assertTrue(switchedKeepNewDorm.clearEcardSession)
+        assertEquals("2510724999", switchedKeepNewDorm.profile.studentId)
+        assertEquals(0.0, switchedKeepNewDorm.profile.cardBalance, 0.001)
+        assertEquals("", switchedKeepNewDorm.profile.cardLastUpdated)
+        assertEquals("12号楼305", switchedKeepNewDorm.profile.dormRoomLabel)
+
+        val switchedUnchangedDormCleared = CampusLogic.resolveManualProfileSave(
+            stored = stored,
+            incoming = stored.copy(studentId = "2510724999"),
+            sessionStudentId = "2210400001",
+            sessionRoomStudentId = ""
+        )
+        assertTrue(switchedUnchangedDormCleared.clearEcardAccountData)
+        assertEquals("", switchedUnchangedDormCleared.profile.dormRoomLabel)
+
+        val clearedId = CampusLogic.resolveManualProfileSave(
+            stored = stored,
+            incoming = stored.copy(studentId = "   "),
+            sessionStudentId = "2210400001",
+            sessionRoomStudentId = ""
+        )
+        assertTrue(clearedId.clearEcardAccountData)
+        assertTrue(clearedId.clearEcardSession)
+        assertEquals("", clearedId.profile.studentId)
+
+        val sessionConflictWithBlankProfile = CampusLogic.resolveManualProfileSave(
+            stored = CampusProfile(studentId = ""),
+            incoming = CampusProfile(studentId = "2510724999"),
+            sessionStudentId = "",
+            sessionRoomStudentId = "2210400001"
+        )
+        assertTrue(sessionConflictWithBlankProfile.clearEcardAccountData)
+        assertTrue(sessionConflictWithBlankProfile.clearEcardSession)
+    }
+
+    @Test
+    fun mergePortalGrades_keepsDistinctExamTypesAndPreservesGpaSelection() {
+        val existing = listOf(
+            GradeEntity(
+                id = "g-normal",
+                name = "高等数学",
+                credit = 5.0,
+                scoreText = "48",
+                scoreNumeric = 48.0,
+                gradePoint = 0.0,
+                semester = "2025-2026 第1学期",
+                examType = "正常考试",
+                includedInGpa = false
+            ),
+            GradeEntity(
+                id = "g-makeup",
+                name = "高等数学",
+                credit = 5.0,
+                scoreText = "62",
+                scoreNumeric = 62.0,
+                gradePoint = 1.2,
+                semester = "2025-2026 第1学期",
+                examType = "补考",
+                includedInGpa = true
+            ),
+            GradeEntity(
+                id = "g-legacy-blank",
+                name = "大学英语",
+                credit = 3.0,
+                scoreText = "85",
+                scoreNumeric = 85.0,
+                gradePoint = 3.5,
+                semester = "2025-2026 第1学期",
+                examType = "",
+                includedInGpa = false
+            )
+        )
+        val imported = listOf(
+            GradeEntity(
+                id = "new-1",
+                name = "高等数学",
+                credit = 5.0,
+                scoreText = "48",
+                scoreNumeric = 48.0,
+                gradePoint = 0.0,
+                semester = "2025-2026 第1学期",
+                examType = "正常考试"
+            ),
+            GradeEntity(
+                id = "new-2",
+                name = "高等数学",
+                credit = 5.0,
+                scoreText = "65",
+                scoreNumeric = 65.0,
+                gradePoint = 1.5,
+                semester = "2025-2026 第1学期",
+                examType = "补考"
+            ),
+            GradeEntity(
+                id = "new-3",
+                name = "大学英语",
+                credit = 3.0,
+                scoreText = "85",
+                scoreNumeric = 85.0,
+                gradePoint = 3.5,
+                semester = "2025-2026 第1学期",
+                examType = "正常考试"
+            ),
+            // Duplicate incoming row collapses to one entry instead of producing duplicate IDs
+            GradeEntity(
+                id = "new-dup",
+                name = "大学英语",
+                credit = 3.0,
+                scoreText = "88",
+                scoreNumeric = 88.0,
+                gradePoint = 3.8,
+                semester = "2025-2026 第1学期",
+                examType = "正常考试"
+            )
+        )
+
+        val merged = CampusLogic.mergePortalGrades(existing, imported)
+        assertEquals(3, merged.size)
+        assertEquals(listOf("g-normal", "g-makeup", "g-legacy-blank"), merged.map { it.id })
+        assertFalse(merged[0].includedInGpa)
+        assertTrue(merged[1].includedInGpa)
+        assertEquals("65", merged[1].scoreText)
+        assertFalse(merged[2].includedInGpa)
+        assertEquals("88", merged[2].scoreText)
+    }
+
+    @Test
+    fun mergePortalExams_updatesRoomAndSeatWithoutErasureAndDedupsBatch() {
+        val existing = listOf(
+            ExamEntity(
+                id = "e-1",
+                title = "数据结构考试",
+                courseId = null,
+                date = "2026-06-20",
+                startTime = "09:00",
+                endTime = "11:00",
+                location = "",
+                note = "期末考试",
+                colorIndex = 3
+            ),
+            ExamEntity(
+                id = "e-2",
+                title = "线性代数考试",
+                courseId = "c-2",
+                date = "2026-06-22",
+                startTime = "14:00",
+                endTime = "16:00",
+                location = "A101 · 12座",
+                note = "期末考试",
+                colorIndex = 1
+            )
+        )
+        val imported = listOf(
+            ExamEntity(
+                id = "inc-1",
+                title = "数据结构考试",
+                courseId = "c-1",
+                date = "2026-06-20",
+                startTime = "09:00",
+                endTime = "11:00",
+                location = "B203 · 18座",
+                note = "期末考试 · 闭卷"
+            ),
+            // Duplicate in batch carrying courseId/location
+            ExamEntity(
+                id = "inc-2",
+                title = "线性代数考试",
+                courseId = null,
+                date = "2026-06-22",
+                startTime = "14:00",
+                endTime = "16:00",
+                location = "",
+                note = ""
+            ),
+            ExamEntity(
+                id = "inc-3",
+                title = "操作系统考试",
+                courseId = null,
+                date = "2026-06-25",
+                startTime = "09:00",
+                endTime = "11:00",
+                location = "C301 · 05座"
+            ),
+            ExamEntity(
+                id = "inc-3-dup",
+                title = "操作系统考试",
+                courseId = "c-3",
+                date = "2026-06-25",
+                startTime = "09:00",
+                endTime = "11:00",
+                location = ""
+            )
+        )
+
+        val result = CampusLogic.mergePortalExams(existing, imported)
+        assertEquals(1, result.addedCount)
+        assertEquals(1, result.updatedCount)
+        assertEquals(2, result.toUpsert.size)
+
+        val updated = result.toUpsert.first { it.id == "e-1" }
+        assertEquals("c-1", updated.courseId)
+        assertEquals("B203 · 18座", updated.location)
+        assertEquals("期末考试 · 闭卷", updated.note)
+        assertEquals(3, updated.colorIndex)
+
+        val added = result.toUpsert.first { it.title == "操作系统考试" }
+        assertEquals("c-3", added.courseId)
+        assertEquals("C301 · 05座", added.location)
+        // e-2 received only blank updates so it stays untouched and is NOT re-upserted
+        assertNull(result.toUpsert.firstOrNull { it.id == "e-2" })
     }
 }

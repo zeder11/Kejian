@@ -46,7 +46,7 @@ class SitJsScriptsTest {
     }
 
     @Test
-    fun allSecondClassScriptsOnlyRecognizeNumbersWithAStudentIdLabel() {
+    fun allSecondClassScriptsShareTheStudentIdExtractor() {
         val scripts = listOf(
             SitJsScripts.fetchSecondClassSummaryAsync,
             SitJsScripts.fetchSecondClassRecordsAsync,
@@ -54,16 +54,34 @@ class SitJsScriptsTest {
             SitJsScripts.fetchSecondClassAllAsync
         )
         val matchExpression = Regex("""line\.match\(/([^/\n]*学号[^/\n]*)/\)""")
-        for (script in scripts) {
+        val sharedExtractor = scripts.first().substringAfter("function extractStudentId(lines) {")
+            .substringBefore("return '';")
+        for ((index, script) in scripts.withIndex()) {
+            assertTrue(script.contains("function extractStudentId(lines) {" + sharedExtractor))
+            assertEquals(if (index == scripts.lastIndex) 5 else 2, Regex("""extractStudentId\(""").findAll(script).count())
             val pattern = Regex(matchExpression.findAll(script).single().groupValues[1])
             assertEquals("00000001", pattern.find("学号：00000001")?.groupValues?.get(1))
             assertEquals("000000000002", pattern.find("姓名：测试 学号 : 000000000002")?.groupValues?.get(1))
+            assertEquals("2500000109", pattern.find("姓名：测试 学号：2500000109 班级：25000001 年级：2025")?.groupValues?.get(1))
+            assertNull(pattern.find("班级：25000001"))
             assertNull(pattern.find("活动名称：QQ 群 000000001"))
             assertNull(pattern.find("活动介绍：00000000001；活动编号 202612030001"))
             assertNull(pattern.find("创建时间：20261203"))
             assertNull(pattern.find("学号：0000000000001"))
-            assertTrue(script.contains("line.indexOf('班级') < 0 && line.indexOf('年级') < 0"))
+            assertFalse(script.contains("line.indexOf('班级') < 0 && line.indexOf('年级') < 0"))
         }
+        assertTrue(sharedExtractor.contains("Math.min(cleaned.length - 1, i + 12)"))
+        assertTrue(sharedExtractor.contains("fields.size >= 2"))
+        assertTrue(sharedExtractor.contains("""replace(/[\u200B-\u200D\uFEFF]/g, '')"""))
+        val headerPattern = Regex(
+            Regex("""cleaned\[i\]\.match\(/([^/\n]+)/\)""").find(sharedExtractor)!!.groupValues[1]
+        )
+        assertEquals("2500000109", headerPattern.matchEntire("测试同学2500000109")?.groupValues?.get(2))
+        assertEquals("2500000109", headerPattern.matchEntire("测试同学 2500000109")?.groupValues?.get(2))
+        assertEquals("2500000109", headerPattern.matchEntire("测试同学(2500000109)")?.groupValues?.get(2))
+        assertNull(headerPattern.matchEntire("测试同学0000000000001"))
+        assertNull(headerPattern.matchEntire("班级：25000001"))
+        assertTrue(scripts.last().contains("(activities && activities.studentId) || extractStudentId(readLines(document).lines) || '';"))
     }
 
     @Test
@@ -75,5 +93,35 @@ class SitJsScriptsTest {
         val wrapped = SitJsScripts.withOriginCheckedMessage(script, "test-request")
         assertTrue(wrapped.contains("requestId: 'test-request', kind: kind, payload: payload, isError: isError"))
         assertTrue(wrapped.contains("syncReply.onError('ecard_auto'"))
+    }
+
+    @Test
+    fun secondClassRecordsConsumeWrappedLineBeforeContinuationCheck() {
+        val singleBody = SitJsScripts.fetchSecondClassRecordsAsync
+            .substringAfter("if (!v && i + 1 < rawLines.length)")
+            .substringBefore("if (k === '创建时间')")
+        assertTrue(Regex("""v = nxt;\s+i\+\+;""").containsMatchIn(singleBody))
+        assertTrue(Regex("""v = v \+ cont;\s+i\+\+;""").containsMatchIn(singleBody))
+
+        val batchBody = SitJsScripts.fetchSecondClassAllAsync
+            .substringAfter("function parseRecordsDoc(")
+            .substringBefore("\n    }")
+        assertTrue(Regex("""v = r\.lines\[i \+ 1\];\s+i\+\+;""").containsMatchIn(batchBody))
+        assertTrue(Regex("""v = v \+ cont;\s+i\+\+;""").containsMatchIn(batchBody))
+    }
+
+    @Test
+    fun secondClassAllActivitiesSlicePopupAndUseEnabledNextControl() {
+        val script = SitJsScripts.fetchSecondClassAllAsync
+        val listFn = script.substringAfter("function parseActivitiesListDoc(").substringBefore("\n    }")
+        assertTrue(listFn.contains("var detailIdx = r.lines.indexOf('活动信息');"))
+        assertTrue(listFn.contains("extractStudentId(headerLines)"))
+        assertTrue(listFn.contains("findEnabledNextControl(doc) ? 'PARTIAL' : 'COMPLETE'"))
+        assertFalse(listFn.contains("r.text.indexOf('下一页')"))
+
+        val enrichFn = script.substringAfter("async function enrichActivitiesWithDetails(")
+            .substringBefore("var viewBtns = [];")
+        assertTrue(enrichFn.contains("readLines(doc).lines.indexOf('活动信息') >= 0"))
+        assertTrue(enrichFn.contains("closeDetailPopup(doc);"))
     }
 }

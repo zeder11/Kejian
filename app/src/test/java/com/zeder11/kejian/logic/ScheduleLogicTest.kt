@@ -1,6 +1,7 @@
 package com.zeder11.kejian.logic
 
 import com.zeder11.kejian.data.CampusActivityEntity
+import com.zeder11.kejian.data.CampusActivityStatus
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.CourseKind
 import com.zeder11.kejian.data.CourseTodoEntity
@@ -887,6 +888,86 @@ class ScheduleLogicTest {
                 settings = settings,
                 dayOverrides = holiday,
                 exams = emptyList()
+            )
+        )
+    }
+
+    @Test
+    fun focusCampusActivity_andPreferenceOverClass() {
+        val day = LocalDate.of(2026, 11, 21) // Saturday
+        val actMorning = CampusActivityEntity(
+            id = "a1",
+            title = "志愿讲解",
+            date = day.toString(),
+            startTime = "09:00",
+            endTime = "10:30",
+            showInSchedule = true,
+            schoolStatus = CampusActivityStatus.REGISTERED
+        )
+        val actAfternoon = CampusActivityEntity(
+            id = "a2",
+            title = "科技沙龙",
+            date = day.toString(),
+            startTime = "14:00",
+            endTime = "15:30",
+            showInSchedule = true,
+            schoolStatus = CampusActivityStatus.REGISTERED
+        )
+        val hiddenAct = CampusActivityEntity(
+            id = "a3",
+            title = "未排期",
+            date = day.toString(),
+            startTime = "08:00",
+            endTime = "09:00",
+            showInSchedule = false
+        )
+        val sortedDayActs = ScheduleLogic.scheduledActivitiesForDate(day, listOf(actAfternoon, hiddenAct, actMorning))
+        assertEquals(listOf("a1", "a2"), sortedDayActs.map { it.id })
+
+        assertEquals(actMorning, ScheduleLogic.focusCampusActivity(sortedDayActs, day, LocalDateTime.of(day, LocalTime.of(9, 30))))
+        assertEquals(actAfternoon, ScheduleLogic.focusCampusActivity(sortedDayActs, day, LocalDateTime.of(day, LocalTime.of(10, 30))))
+        assertNull(ScheduleLogic.focusCampusActivity(sortedDayActs, day, LocalDateTime.of(day, LocalTime.of(15, 30))))
+
+        val lateClass = ClassOccurrence(
+            CourseEntity("c1", "概率论"),
+            session(id = "s1", start = 5, end = 6),
+            LocalTime.of(13, 0),
+            LocalTime.of(14, 35)
+        )
+        // No class focus -> prefers activity
+        assertTrue(
+            ScheduleLogic.shouldPreferCampusActivityOverClass(
+                classFocus = null,
+                activityFocus = actMorning,
+                today = day,
+                now = LocalDateTime.of(day, LocalTime.of(8, 30))
+            )
+        )
+        // Activity starts at 09:00 < class at 13:00 -> prefers activity
+        assertTrue(
+            ScheduleLogic.shouldPreferCampusActivityOverClass(
+                classFocus = lateClass,
+                activityFocus = actMorning,
+                today = day,
+                now = LocalDateTime.of(day, LocalTime.of(8, 30))
+            )
+        )
+        // Class ongoing at 13:30 while afternoon activity starts at 14:00 -> keeps ongoing class
+        assertFalse(
+            ScheduleLogic.shouldPreferCampusActivityOverClass(
+                classFocus = lateClass,
+                activityFocus = actAfternoon,
+                today = day,
+                now = LocalDateTime.of(day, LocalTime.of(13, 30))
+            )
+        )
+        // Afternoon activity starts at 14:00 > class start 13:00 (when before 13:00) -> keeps earlier class
+        assertFalse(
+            ScheduleLogic.shouldPreferCampusActivityOverClass(
+                classFocus = lateClass,
+                activityFocus = actAfternoon,
+                today = day,
+                now = LocalDateTime.of(day, LocalTime.of(12, 30))
             )
         )
     }

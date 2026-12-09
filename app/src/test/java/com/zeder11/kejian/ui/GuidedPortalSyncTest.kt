@@ -1067,4 +1067,61 @@ class GuidedPortalSyncTest {
         val (_, ad2) = GuidedPortalSyncReducer.decideApiAuthRecovery(a1)
         assertEquals(PortalRecoveryDecision.FAIL_ALREADY_RECOVERED, ad2)
     }
+
+    @Test
+    fun manualBarActionPreservesCompletedOrConnectingStateAcrossDifferentActions() {
+        val task = GuidedPortalTask.JWXT_ALL
+        val completedResult = GuidedSecondClassResult(
+            tone = GuidedResultTone.SUCCESS,
+            headline = "教务同步完成",
+            switchedAccount = false,
+            sections = emptyList(),
+            summaryMessage = "ok"
+        )
+        val resultState = GuidedSyncState(
+            attemptId = 2L,
+            autoTriggeredAttemptId = 2L,
+            phase = GuidedSyncPhase.RESULT,
+            manualWebMode = true,
+            result = completedResult
+        )
+
+        val afterOtherActionFromResult = GuidedPortalSyncReducer.onManualBarAction(resultState, task, "exams")
+        assertEquals(GuidedSyncPhase.RESULT, afterOtherActionFromResult.phase)
+        assertEquals(2L, afterOtherActionFromResult.attemptId)
+        assertEquals(completedResult, afterOtherActionFromResult.result)
+        assertTrue(afterOtherActionFromResult.manualWebMode)
+
+        val backToGuidedFromResult = GuidedPortalSyncReducer.toggleManualWebMode(afterOtherActionFromResult, showWeb = false)
+        assertEquals(GuidedSyncPhase.RESULT, backToGuidedFromResult.phase)
+        assertTrue(GuidedPortalSyncReducer.shouldShowOverlay(backToGuidedFromResult))
+
+        val syncingState = GuidedPortalSyncReducer.markAutoSyncStarted(
+            GuidedPortalSyncReducer.initialState(task),
+            task
+        )
+        val afterOtherActionWhileSyncing = GuidedPortalSyncReducer.onManualBarAction(syncingState, task, "exams")
+        assertEquals(GuidedSyncPhase.CONNECTING, afterOtherActionWhileSyncing.phase)
+        assertEquals(2L, afterOtherActionWhileSyncing.attemptId)
+        assertNull(afterOtherActionWhileSyncing.autoTriggeredAttemptId)
+        assertTrue(afterOtherActionWhileSyncing.manualWebMode)
+
+        val backToGuidedFromSyncing = GuidedPortalSyncReducer.toggleManualWebMode(afterOtherActionWhileSyncing, showWeb = false)
+        assertTrue(
+            GuidedPortalSyncReducer.shouldAutoTriggerSync(
+                state = backToGuidedFromSyncing,
+                url = "https://jwxt.sit.edu.cn/jwglxt/xtgl/index_initMenu.html",
+                isLoading = false,
+                networkErrorHost = null,
+                canSync = true,
+                task = task
+            )
+        )
+
+        val afterSameAction = GuidedPortalSyncReducer.onManualBarAction(resultState, task, task.syncKind)
+        assertEquals(GuidedSyncPhase.SYNCING, afterSameAction.phase)
+        assertEquals(3L, afterSameAction.attemptId)
+        assertEquals(3L, afterSameAction.autoTriggeredAttemptId)
+        assertFalse(afterSameAction.manualWebMode)
+    }
 }
