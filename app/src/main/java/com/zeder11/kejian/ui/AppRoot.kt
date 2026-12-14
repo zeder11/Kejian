@@ -313,6 +313,7 @@ fun AppRoot(
                         onEditExam = openExamEditor,
                         onOpenPortal = openPortal,
                         onImportScheduleGuided = { openGuidedPortal(GuidedPortalTask.JWXT_SCHEDULE) },
+                        onSyncJwxtAllGuided = { openGuidedPortal(GuidedPortalTask.JWXT_ALL) },
                         onEditCourse = editCourse,
                         onAddOnlineCourse = openNewOnlineCourse,
                         onUpdateAppearance = { updated ->

@@ -1104,7 +1104,22 @@ object SitPortalParser {
     private val secondClassProfileField =
         Regex("""^(年$SECOND_CLASS_WHITESPACE*级|学$SECOND_CLASS_WHITESPACE*院|专$SECOND_CLASS_WHITESPACE*业|班$SECOND_CLASS_WHITESPACE*级)$SECOND_CLASS_WHITESPACE*(?:[:：]|$)""")
     private val secondClassProfileWhitespace = Regex("$SECOND_CLASS_WHITESPACE+")
-    private val secondClassProfileControls = setOf("全选", "导出", "重置条件", "第二课堂学分情况")
+    private val secondClassProfileControls = setOf(
+        "全选", "导出", "重置条件", "第二课堂学分情况",
+        "班级", "年级", "学院", "专业",
+        "活动编号", "项目编号", "记录编号", "编号", "创建时间",
+        "活动名称", "项目名称", "主办方", "活动时间", "活动地点", "审核状态",
+        "联系电话", "手机号", "电话", "群号", "QQ群", "QQ"
+    )
+    private val secondClassForbiddenPrefix =
+        Regex("班级|年级|学院|专业|编号|创建时间|活动|项目|主办方|审核|群号|电话|手机|qq|微信", RegexOption.IGNORE_CASE)
+
+    private fun isValidSecondClassProfilePrefix(label: String): Boolean {
+        val compact = secondClassProfileWhitespace.replace(label, "")
+        return compact.length >= 2 &&
+            compact !in secondClassProfileControls &&
+            !secondClassForbiddenPrefix.containsMatchIn(compact)
+    }
 
     private fun extractSecondClassStudentId(lines: List<String>): String {
         val cleaned = lines.mapNotNull { raw ->
@@ -1118,12 +1133,13 @@ object SitPortalParser {
             }
         }
 
+        val weakCandidates = linkedSetOf<String>()
         for ((index, line) in cleaned.withIndex()) {
             val previous = cleaned.getOrNull(index - 1).orEmpty()
             val headerMatch = secondClassProfileHeader.matchEntire(line)
-            val candidate = headerMatch?.takeIf { it.groupValues[1].trim() !in secondClassProfileControls }?.groupValues?.get(2)
+            val candidate = headerMatch?.takeIf { isValidSecondClassProfilePrefix(it.groupValues[1]) }?.groupValues?.get(2)
                 ?: secondClassIdOnly.matchEntire(line)?.takeIf {
-                    secondClassProfileName.matches(previous) && previous !in secondClassProfileControls
+                    secondClassProfileName.matches(previous) && isValidSecondClassProfilePrefix(previous)
                 }?.groupValues?.get(1)
                 ?: continue
             val fields = (index + 1..minOf(cleaned.lastIndex, index + 12)).mapNotNullTo(mutableSetOf()) {
@@ -1131,9 +1147,11 @@ object SitPortalParser {
                     secondClassProfileWhitespace.replace(label, "")
                 }
             }
-            if (fields.size >= 2 && fields.any { it != "学院" }) return candidate
+            if (fields.size >= 2 && fields.any { it != "学院" }) {
+                weakCandidates += candidate
+            }
         }
-        return ""
+        return weakCandidates.singleOrNull().orEmpty()
     }
 
     /** Parses second-class summary JSON extracted from `https://xg.sit.edu.cn/dektxf/xfqktj`. */
@@ -1499,18 +1517,6 @@ object SitPortalParser {
             if (ok && raw.isNotBlank()) raw else error(obj.str("error").ifBlank { defaultErr })
         }
 
-        fun hasMorePages(raw: String, parsedCount: Int): Boolean {
-            val el = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return false
-            val obj = el as? JsonObject ?: return false
-            val totalResult = obj.str("totalResult").toIntOrNull()
-                ?: obj.str("totalCount").toIntOrNull()
-                ?: obj.str("total").toIntOrNull()
-            if (totalResult != null && totalResult > parsedCount) return true
-            val totalPage = obj.str("totalPage").toIntOrNull()
-            val currentPage = obj.str("currentPage").toIntOrNull() ?: 1
-            return totalPage != null && totalPage > currentPage
-        }
-
         val scheduleResult = unwrapSection("schedule", "未能获取课表数据").fold(
             onSuccess = { parseZhengfangScheduleJson(it, settings) },
             onFailure = { Result.failure(it) }
@@ -1518,9 +1524,13 @@ object SitPortalParser {
         var examsPartial = false
         val examsResult = unwrapSection("exams", "未能获取考试数据").fold(
             onSuccess = { raw ->
-                val res = if (isExplicitEmptyItems(raw)) Result.success(emptyList())
-                else parseZhengfangExamsJson(raw, existingCourses)
-                res.getOrNull()?.let { examsPartial = hasMorePages(raw, it.size) }
+                val partial = hasMoreZhengfangPages(raw)
+                val res = when {
+                    isExplicitEmptyItems(raw) -> Result.success(emptyList())
+                    partial && isRawItemArrayEmpty(raw) -> Result.failure(IllegalStateException("考试数据未完整返回（接口存在后续页），请重试"))
+                    else -> parseZhengfangExamsJson(raw, existingCourses)
+                }
+                res.getOrNull()?.let { examsPartial = hasMoreZhengfangPages(raw, it.size) }
                 res
             },
             onFailure = { Result.failure(it) }
@@ -1528,9 +1538,13 @@ object SitPortalParser {
         var gradesPartial = false
         val gradesResult = unwrapSection("grades", "未能获取成绩数据").fold(
             onSuccess = { raw ->
-                val res = if (isExplicitEmptyItems(raw)) Result.success(emptyList())
-                else parseZhengfangGradesJson(raw)
-                res.getOrNull()?.let { gradesPartial = hasMorePages(raw, it.size) }
+                val partial = hasMoreZhengfangPages(raw)
+                val res = when {
+                    isExplicitEmptyItems(raw) -> Result.success(emptyList())
+                    partial && isRawItemArrayEmpty(raw) -> Result.failure(IllegalStateException("成绩数据未完整返回（接口存在后续页），请重试"))
+                    else -> parseZhengfangGradesJson(raw)
+                }
+                res.getOrNull()?.let { gradesPartial = hasMoreZhengfangPages(raw, it.size) }
                 res
             },
             onFailure = { Result.failure(it) }
@@ -1615,11 +1629,31 @@ object SitPortalParser {
 
     private fun round2(v: Double): Double = Math.round(v * 100.0) / 100.0
 
-    internal fun isExplicitEmptyItems(raw: String): Boolean {
+    internal fun hasMoreZhengfangPages(raw: String, fallbackCount: Int = 0): Boolean {
         val el = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return false
         val obj = el as? JsonObject ?: return false
-        val items = obj["items"] as? JsonArray ?: return false
+        if ((obj["kejianPartial"] as? JsonPrimitive)?.booleanOrNull == true) return true
+        val rawItemCount = (obj["items"] as? JsonArray)?.size
+            ?: (obj["data"] as? JsonArray)?.size
+            ?: fallbackCount
+        val totalResult = listOf("totalResult", "totalCount", "total")
+            .firstNotNullOfOrNull { key -> obj.str(key).toIntOrNull()?.takeIf { it > 0 } }
+        if (totalResult != null && totalResult > rawItemCount) return true
+        val totalPage = obj.str("totalPage").toIntOrNull()?.takeIf { it > 0 }
+        val currentPage = obj.str("currentPage").toIntOrNull()?.takeIf { it > 0 } ?: 1
+        return totalPage != null && totalPage > currentPage
+    }
+
+    internal fun isRawItemArrayEmpty(raw: String): Boolean {
+        val el = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return false
+        val obj = el as? JsonObject ?: return false
+        val items = (obj["items"] as? JsonArray) ?: (obj["data"] as? JsonArray) ?: return false
         return items.isEmpty()
+    }
+
+    internal fun isExplicitEmptyItems(raw: String): Boolean {
+        if (!isRawItemArrayEmpty(raw)) return false
+        return !hasMoreZhengfangPages(raw)
     }
 
     private fun extractItemsArray(root: JsonElement): JsonArray = when {

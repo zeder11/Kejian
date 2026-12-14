@@ -124,6 +124,7 @@ fun WeekScreen(
     onEditExam: (ExamEntity?) -> Unit,
     onOpenPortal: (String) -> Unit,
     onImportScheduleGuided: () -> Unit = { onOpenPortal(SitPortalUrls.JWXT_HOME) },
+    onSyncJwxtAllGuided: () -> Unit = onImportScheduleGuided,
     onEditCourse: (CourseEntity?) -> Unit,
     onAddOnlineCourse: () -> Unit,
     onUpdateAppearance: (AppearanceSettings) -> Unit = {},
@@ -332,7 +333,7 @@ fun WeekScreen(
                 }
                 Spacer(Modifier.weight(1f))
                 TextButton(
-                    onClick = onImportScheduleGuided,
+                    onClick = onSyncJwxtAllGuided,
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
                 ) {
                     Text("教务", maxLines = 1, softWrap = false)

@@ -277,16 +277,215 @@ object SitJsScripts {
         })();
     """.trimIndent()
 
+    private val jwxtPagedQueryHelper = """
+        async function fetchPagedJwxt(url, showCount, maxPages, deadlineMs, postFn, isAuthDeniedFn) {
+            function buildBody(page) {
+                return 'xnm=&xqm=&queryModel.showCount=' + showCount + '&queryModel.currentPage=' + page;
+            }
+            function toPositiveInt(val) {
+                if (val === null || val === undefined || val === '') return 0;
+                var n = parseInt(String(val), 10);
+                return isFinite(n) && n > 0 ? n : 0;
+            }
+            function canonicalKey(item) {
+                if (!item || typeof item !== 'object') return String(item);
+                var keys = Object.keys(item).sort();
+                var ordered = {};
+                for (var idx = 0; idx < keys.length; idx++) {
+                    ordered[keys[idx]] = item[keys[idx]];
+                }
+                try { return JSON.stringify(ordered); } catch (_) { return String(item); }
+            }
+            function postWithBudget(body, remainingMs) {
+                return new Promise(function(resolve) {
+                    var settled = false;
+                    var timer = setTimeout(function() {
+                        if (!settled) {
+                            settled = true;
+                            resolve({ timedOut: true });
+                        }
+                    }, Math.max(1000, remainingMs));
+                    postFn(url, body).then(function(res) {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timer);
+                            resolve(res);
+                        }
+                    }, function(err) {
+                        if (!settled) {
+                            settled = true;
+                            clearTimeout(timer);
+                            resolve({ failed: true, error: err });
+                        }
+                    });
+                });
+            }
+
+            var firstBudget = deadlineMs ? Math.max(2000, deadlineMs - Date.now()) : 12000;
+            var firstRes = await postWithBudget(buildBody(1), firstBudget);
+            if (!firstRes || firstRes.timedOut) {
+                return { kind: 'timeout' };
+            }
+            if (firstRes.failed) {
+                throw firstRes.error;
+            }
+            if (firstRes.authRedirect || isAuthDeniedFn(firstRes)) {
+                return { kind: 'auth', res: firstRes };
+            }
+            if (!firstRes.ok) {
+                return { kind: 'http_error', res: firstRes };
+            }
+            var firstText = firstRes.text || '';
+            if (!firstText || firstText.trim().charAt(0) !== '{') {
+                return { kind: 'not_json', res: firstRes };
+            }
+            var firstObj = null;
+            try {
+                firstObj = JSON.parse(firstText);
+            } catch (_) {
+                return { kind: 'ok', raw: firstText };
+            }
+            var listKey = firstObj && Array.isArray(firstObj.items)
+                ? 'items'
+                : (firstObj && Array.isArray(firstObj.data) ? 'data' : null);
+            if (!listKey) {
+                return { kind: 'ok', raw: firstText };
+            }
+
+            var firstList = firstObj[listKey];
+            var totalResult = toPositiveInt(firstObj.totalResult) || toPositiveInt(firstObj.totalCount) || toPositiveInt(firstObj.total);
+            var totalPage = toPositiveInt(firstObj.totalPage);
+            var lastCompletedPage = toPositiveInt(firstObj.currentPage) || 1;
+            var allItems = firstList.slice();
+            var seenKeys = new Set();
+            var firstKeys = [];
+            for (var fi = 0; fi < firstList.length; fi++) {
+                var fk = canonicalKey(firstList[fi]);
+                seenKeys.add(fk);
+                firstKeys.push(fk);
+            }
+            var seenPageSigs = new Set();
+            if (firstKeys.length > 0) {
+                seenPageSigs.add(firstKeys.slice().sort().join('\n'));
+            }
+            var fetchedExtra = false;
+            var partial = firstList.length === 0 && (totalResult > 0 || totalPage > 1);
+
+            for (var page = lastCompletedPage + 1; page <= maxPages; page++) {
+                if (firstList.length === 0) break;
+                if (totalPage > 0 && page > totalPage) break;
+                if (totalResult > 0 && allItems.length >= totalResult) break;
+                if (totalPage <= 0 && totalResult <= 0) break;
+                var remaining = deadlineMs ? (deadlineMs - Date.now()) : 12000;
+                if (remaining < 600) {
+                    partial = true;
+                    break;
+                }
+
+                var nextRes = await postWithBudget(buildBody(page), remaining);
+                if (!nextRes || nextRes.timedOut || nextRes.failed || nextRes.authRedirect || isAuthDeniedFn(nextRes) || !nextRes.ok) {
+                    partial = true;
+                    break;
+                }
+                var nextText = nextRes.text || '';
+                if (!nextText || nextText.trim().charAt(0) !== '{') {
+                    partial = true;
+                    break;
+                }
+                var nextObj = null;
+                try {
+                    nextObj = JSON.parse(nextText);
+                } catch (_) {
+                    partial = true;
+                    break;
+                }
+                var nextList = nextObj && Array.isArray(nextObj[listKey])
+                    ? nextObj[listKey]
+                    : (nextObj && Array.isArray(nextObj.items)
+                        ? nextObj.items
+                        : (nextObj && Array.isArray(nextObj.data) ? nextObj.data : null));
+                if (!nextList || nextList.length === 0) {
+                    partial = true;
+                    break;
+                }
+                var returnedPage = toPositiveInt(nextObj.currentPage);
+                if (returnedPage > 0 && returnedPage !== page) {
+                    partial = true;
+                    break;
+                }
+
+                var pageKeys = [];
+                for (var pi = 0; pi < nextList.length; pi++) {
+                    pageKeys.push(canonicalKey(nextList[pi]));
+                }
+                var pageSig = pageKeys.slice().sort().join('\n');
+                if (seenPageSigs.has(pageSig)) {
+                    partial = true;
+                    break;
+                }
+                seenPageSigs.add(pageSig);
+
+                var addedInPage = 0;
+                var hadCrossPageDup = false;
+                for (var k = 0; k < nextList.length; k++) {
+                    if (seenKeys.has(pageKeys[k])) {
+                        hadCrossPageDup = true;
+                    } else {
+                        seenKeys.add(pageKeys[k]);
+                        allItems.push(nextList[k]);
+                        addedInPage++;
+                    }
+                }
+                if (addedInPage === 0) {
+                    partial = true;
+                    break;
+                }
+                if (hadCrossPageDup) {
+                    partial = true;
+                }
+                lastCompletedPage = page;
+                fetchedExtra = true;
+                var nextTotalResult = toPositiveInt(nextObj.totalResult) || toPositiveInt(nextObj.totalCount) || toPositiveInt(nextObj.total);
+                if (nextTotalResult > totalResult) totalResult = nextTotalResult;
+                var nextTotalPage = toPositiveInt(nextObj.totalPage);
+                if (nextTotalPage > totalPage) totalPage = nextTotalPage;
+            }
+
+            if ((totalPage > 0 && lastCompletedPage < totalPage) || (totalResult > 0 && allItems.length < totalResult)) {
+                partial = true;
+            }
+            if (!fetchedExtra && !partial) {
+                return { kind: 'ok', raw: firstText };
+            }
+            var merged = Object.assign({}, firstObj, {
+                currentPage: lastCompletedPage
+            });
+            merged[listKey] = allItems;
+            if (partial) {
+                merged.kejianPartial = true;
+            }
+            if (totalResult > 0) {
+                if ('totalResult' in firstObj) merged.totalResult = totalResult;
+                if ('totalCount' in firstObj) merged.totalCount = totalResult;
+                if ('total' in firstObj) merged.total = totalResult;
+            }
+            if (totalPage > 0 && 'totalPage' in firstObj) {
+                merged.totalPage = totalPage;
+            }
+            return { kind: 'ok', raw: JSON.stringify(merged) };
+        }
+    """.trimIndent().prependIndent("            ")
+
     val fetchExamsAsync: String = tableOrApiScript(
         kind = "exams",
         apiPath = "/kwgl/kscx_cxXsksxxIndex.html?doType=query&gnmkdm=N358105",
-        formExtra = "xnm=&xqm=&queryModel.showCount=100&queryModel.currentPage=1"
+        showCount = 100
     )
 
     val fetchGradesAsync: String = tableOrApiScript(
         kind = "grades",
         apiPath = "/cjcx/cjcx_cxDgXscj.html?doType=query&gnmkdm=N305005",
-        formExtra = "xnm=&xqm=&queryModel.showCount=300&queryModel.currentPage=1"
+        showCount = 300
     )
 
     /**
@@ -379,6 +578,7 @@ object SitJsScripts {
                     });
                 });
             }
+$jwxtPagedQueryHelper
 
             try {
                 var docs = collectDocs();
@@ -422,34 +622,52 @@ object SitJsScripts {
                 })(), 12000, '课表');
 
                 var examsTask = withTimeout(
-                    postForm(
+                    fetchPagedJwxt(
                         meta.base + '/kwgl/kscx_cxXsksxxIndex.html?doType=query&gnmkdm=N358105',
-                        'xnm=&xqm=&queryModel.showCount=100&queryModel.currentPage=1'
-                    ).then(function(res) {
-                        if (res.authRedirect || isJwxtAuthDenied(res)) {
+                        100,
+                        10,
+                        Date.now() + 14000,
+                        postForm,
+                        isJwxtAuthDenied
+                    ).then(function(outcome) {
+                        if (outcome.kind === 'timeout') {
+                            return { ok: false, error: '考试加载超时' };
+                        }
+                        if (outcome.kind === 'auth') {
                             return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
                         }
-                        if (!res.ok) return { ok: false, error: '考试接口返回 HTTP ' + res.httpStatus };
-                        if (res.text && res.text.trim().startsWith('{')) return { ok: true, raw: res.text };
+                        if (outcome.kind === 'http_error') {
+                            return { ok: false, error: '考试接口返回 HTTP ' + outcome.res.httpStatus };
+                        }
+                        if (outcome.kind === 'ok') return { ok: true, raw: outcome.raw };
                         return { ok: false, error: '未获取到考试数据' };
                     }),
-                    12000,
+                    18000,
                     '考试'
                 );
 
                 var gradesTask = withTimeout(
-                    postForm(
+                    fetchPagedJwxt(
                         meta.base + '/cjcx/cjcx_cxDgXscj.html?doType=query&gnmkdm=N305005',
-                        'xnm=&xqm=&queryModel.showCount=300&queryModel.currentPage=1'
-                    ).then(function(res) {
-                        if (res.authRedirect || isJwxtAuthDenied(res)) {
+                        300,
+                        10,
+                        Date.now() + 14000,
+                        postForm,
+                        isJwxtAuthDenied
+                    ).then(function(outcome) {
+                        if (outcome.kind === 'timeout') {
+                            return { ok: false, error: '成绩加载超时' };
+                        }
+                        if (outcome.kind === 'auth') {
                             return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
                         }
-                        if (!res.ok) return { ok: false, error: '成绩接口返回 HTTP ' + res.httpStatus };
-                        if (res.text && res.text.trim().startsWith('{')) return { ok: true, raw: res.text };
+                        if (outcome.kind === 'http_error') {
+                            return { ok: false, error: '成绩接口返回 HTTP ' + outcome.res.httpStatus };
+                        }
+                        if (outcome.kind === 'ok') return { ok: true, raw: outcome.raw };
                         return { ok: false, error: '未获取到成绩数据' };
                     }),
-                    12000,
+                    18000,
                     '成绩'
                 );
 
@@ -470,7 +688,7 @@ object SitJsScripts {
         })();
     """.trimIndent()
 
-    private fun tableOrApiScript(kind: String, apiPath: String, formExtra: String): String = """
+    private fun tableOrApiScript(kind: String, apiPath: String, showCount: Int): String = """
         (function() {
             function collectDocs() {
                 var docs = [document];
@@ -496,6 +714,13 @@ object SitJsScripts {
                     for (var i = 0; i < ths.length; i++) {
                         headers.push((ths[i].innerText || ths[i].textContent || '').trim());
                     }
+                    var headerJoined = headers.join('|');
+                    var headerMatchesKind = '$kind' === 'exams'
+                        ? (headerJoined.indexOf('考试时间') >= 0 || headerJoined.indexOf('考试地点') >= 0)
+                        : ('$kind' === 'grades'
+                            ? (headerJoined.indexOf('成绩') >= 0 && (headerJoined.indexOf('学分') >= 0 || headerJoined.indexOf('课程名称') >= 0 || headerJoined.indexOf('绩点') >= 0))
+                            : true);
+                    if (!headerMatchesKind) continue;
                     var rows = table.querySelectorAll('tbody tr.jqgrow, tbody tr');
                     var items = [];
                     for (var r = 0; r < rows.length; r++) {
@@ -530,6 +755,21 @@ object SitJsScripts {
                 var t = (res.text || '').trim();
                 return t.charAt(0) !== '{' && /无访问权限|没有访问权限|无权访问|登录超时|会话已过期|login_slogin/i.test(t);
             }
+            function postForm(url, body) {
+                return fetch(url, {
+                    method: 'POST',
+                    credentials: 'include',
+                    redirect: 'manual',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                    body: body
+                }).then(function(r) {
+                    if (r.type === 'opaqueredirect') return { authRedirect: true };
+                    return r.text().then(function(txt) {
+                        return { httpStatus: r.status, ok: r.ok, url: r.url || '', text: txt };
+                    });
+                });
+            }
+$jwxtPagedQueryHelper
             try {
                 var domImmediate = readDomGrid();
                 if (!domImmediate && hasJwxtAuthDeniedDom()) {
@@ -539,44 +779,49 @@ object SitJsScripts {
                 var href = window.location.href || '';
                 var idx = href.indexOf('/jwglxt');
                 var base = idx >= 0 ? href.substring(0, idx + 7) : (window.location.origin + '/jwglxt');
-                fetch(base + '$apiPath', {
-                    method: 'POST',
-                    credentials: 'include',
-                    redirect: 'manual',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-                    body: '$formExtra'
-                }).then(function(r) {
-                    if (r.type === 'opaqueredirect') return { authRedirect: true };
-                    return r.text().then(function(txt) {
-                        return { httpStatus: r.status, ok: r.ok, url: r.url || '', text: txt };
-                    });
-                }).then(function(res) {
-                    if (res.authRedirect) {
-                        window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务登录已失效');
+                fetchPagedJwxt(
+                    base + '$apiPath',
+                    $showCount,
+                    10,
+                    Date.now() + 18000,
+                    postForm,
+                    isJwxtAuthDenied
+                ).then(function(outcome) {
+                    var res = outcome.res || {};
+                    if (outcome.kind === 'timeout') {
+                        window.KeJianBridge.onError('$kind', '正方教务加载超时，请确认校园网或 EasyConnect 后重试');
                         return;
                     }
-                    if (res.httpStatus === 401 || res.httpStatus === 403) {
-                        window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务接口返回 HTTP ' + res.httpStatus);
+                    if (outcome.kind === 'auth') {
+                        if (res.authRedirect) {
+                            window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务登录已失效');
+                        } else if (res.httpStatus === 401 || res.httpStatus === 403) {
+                            window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务接口返回 HTTP ' + res.httpStatus);
+                        } else {
+                            window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效');
+                        }
                         return;
                     }
-                    if (!res.ok) {
+                    if (outcome.kind === 'http_error') {
                         var domErrFallback = readDomGrid();
                         if (domErrFallback) window.KeJianBridge.onResult('$kind', domErrFallback);
                         else window.KeJianBridge.onError('$kind', '接口返回 HTTP ' + res.httpStatus);
                         return;
                     }
-                    var txt = res.text || '';
-                    if (txt && txt.trim().startsWith('{')) {
-                        window.KeJianBridge.onResult('$kind', txt);
-                    } else {
-                        var dom = readDomGrid();
-                        if (dom) {
-                            window.KeJianBridge.onResult('$kind', dom);
-                        } else if (hasJwxtAuthDeniedDom() || isJwxtAuthDenied(res)) {
-                            window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效');
-                        } else {
-                            window.KeJianBridge.onError('$kind', '请先进入教务系统对应查询页面后再点同步');
+                    if (outcome.kind === 'ok') {
+                        var txt = outcome.raw || '';
+                        if (txt && txt.trim().startsWith('{')) {
+                            window.KeJianBridge.onResult('$kind', txt);
+                            return;
                         }
+                    }
+                    var dom = readDomGrid();
+                    if (dom) {
+                        window.KeJianBridge.onResult('$kind', dom);
+                    } else if (hasJwxtAuthDeniedDom() || isJwxtAuthDenied(res)) {
+                        window.KeJianBridge.onError('$kind', 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效');
+                    } else {
+                        window.KeJianBridge.onError('$kind', '请先进入教务系统对应查询页面后再点同步');
                     }
                 }).catch(function(err) {
                     var dom = readDomGrid();
@@ -1089,15 +1334,23 @@ object SitJsScripts {
                 }
             }
 
-            var controls = ['全选', '导出', '重置条件', '第二课堂学分情况'];
+            var controls = ['全选', '导出', '重置条件', '第二课堂学分情况', '班级', '年级', '学院', '专业', '活动编号', '项目编号', '记录编号', '编号', '创建时间', '活动名称', '项目名称', '主办方', '活动时间', '活动地点', '审核状态', '联系电话', '手机号', '电话', '群号', 'QQ群', 'QQ'];
+            var forbiddenPrefix = /班级|年级|学院|专业|编号|创建时间|活动|项目|主办方|审核|群号|电话|手机|qq|微信/i;
+            function isValidProfilePrefix(label) {
+                var compact = String(label || '').replace(/\s+/g, '');
+                if (compact.length < 2) return false;
+                if (controls.indexOf(compact) >= 0) return false;
+                return !forbiddenPrefix.test(compact);
+            }
+            var weakCandidates = new Set();
             for (var i = 0; i < cleaned.length; i++) {
                 var candidate = '';
                 var header = cleaned[i].match(/^([^\d:：]{2,24}?)\s*[（(]?(\d{8,12})[）)]?${'$'}/);
-                if (header && controls.indexOf(header[1].trim()) < 0) {
+                if (header && isValidProfilePrefix(header[1])) {
                     candidate = header[2];
                 } else {
                     var previous = cleaned[i - 1] || '';
-                    if (/^[^\d:：]{2,24}${'$'}/.test(previous) && controls.indexOf(previous) < 0) {
+                    if (/^[^\d:：]{2,24}${'$'}/.test(previous) && isValidProfilePrefix(previous)) {
                         var splitMatch = cleaned[i].match(idOnly);
                         if (splitMatch) candidate = splitMatch[1];
                     }
@@ -1110,8 +1363,11 @@ object SitJsScripts {
                     if (field) fields.add(field[1].replace(/\s+/g, ''));
                 }
                 if (fields.size >= 2 && (fields.has('年级') || fields.has('专业') || fields.has('班级'))) {
-                    return candidate;
+                    weakCandidates.add(candidate);
                 }
+            }
+            if (weakCandidates.size === 1) {
+                return weakCandidates.values().next().value;
             }
             return '';
         }

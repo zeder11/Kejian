@@ -1078,27 +1078,37 @@ fun SitPortalDialog(
                                         }
                                     }
                                     "exams" -> {
-                                        val parsed = SitPortalParser.parseZhengfangExamsJson(payload, latestState.courses)
-                                        parsed.onSuccess { list ->
-                                            scope.launch {
-                                                latestViewModel.importPortalExams(list).onSuccess { mergeRes ->
-                                                    val msg = when {
-                                                        mergeRes.addedCount > 0 && mergeRes.updatedCount > 0 ->
-                                                            "已导入 ${mergeRes.addedCount} 场新考试并更新 ${mergeRes.updatedCount} 场安排"
-                                                        mergeRes.addedCount > 0 ->
-                                                            "已导入 ${mergeRes.addedCount} 场新考试并更新提醒"
-                                                        mergeRes.updatedCount > 0 ->
-                                                            "已更新 ${mergeRes.updatedCount} 场考试安排（匹配 ${list.size} 场）"
-                                                        else -> "考试安排已是最新（匹配 ${list.size} 场）"
+                                        val examsPartial = SitPortalParser.hasMoreZhengfangPages(payload)
+                                        val partialNote = if (examsPartial) "（接口存在后续页）" else ""
+                                        if (examsPartial && SitPortalParser.isRawItemArrayEmpty(payload)) {
+                                            latestMessage("考试数据未完整返回（接口存在后续页），请重试")
+                                        } else {
+                                            val parsed = SitPortalParser.parseZhengfangExamsJson(payload, latestState.courses)
+                                            parsed.onSuccess { list ->
+                                                scope.launch {
+                                                    latestViewModel.importPortalExams(list).onSuccess { mergeRes ->
+                                                        val msg = when {
+                                                            mergeRes.addedCount > 0 && mergeRes.updatedCount > 0 ->
+                                                                "已导入 ${mergeRes.addedCount} 场新考试并更新 ${mergeRes.updatedCount} 场安排$partialNote"
+                                                            mergeRes.addedCount > 0 ->
+                                                                "已导入 ${mergeRes.addedCount} 场新考试并更新提醒$partialNote"
+                                                            mergeRes.updatedCount > 0 ->
+                                                                "已更新 ${mergeRes.updatedCount} 场考试安排（匹配 ${list.size} 场）$partialNote"
+                                                            examsPartial ->
+                                                                "仅核对到 ${list.size} 场考试（接口存在后续页）"
+                                                            else -> "考试安排已是最新（匹配 ${list.size} 场）"
+                                                        }
+                                                        latestMessage(msg)
+                                                    }.onFailure { err ->
+                                                        latestMessage(err.message ?: "写入考试安排失败，请重试")
                                                     }
-                                                    latestMessage(msg)
-                                                }.onFailure { err ->
-                                                    latestMessage(err.message ?: "写入考试安排失败，请重试")
                                                 }
-                                            }
-                                        }.onFailure { latestMessage(GuidedPortalSyncReducer.stripJwxtAuthPrefix(it.message ?: "未识别到考试数据，请先进入考试查询页")) }
+                                            }.onFailure { latestMessage(GuidedPortalSyncReducer.stripJwxtAuthPrefix(it.message ?: "未识别到考试数据，请先进入考试查询页")) }
+                                        }
                                     }
                                     "grades" -> {
+                                        val gradesPartial = SitPortalParser.hasMoreZhengfangPages(payload)
+                                        val partialNote = if (gradesPartial) "（接口存在后续页）" else ""
                                         if (isGuidedMode && requestGuidedAttemptId != null && SitPortalParser.isExplicitEmptyItems(payload)) {
                                             if (!guidedDisposed && guidedState.attemptId == requestGuidedAttemptId) {
                                                 guidedState = GuidedPortalSyncReducer.onSyncCompleted(
@@ -1106,7 +1116,7 @@ fun SitPortalDialog(
                                                     requestGuidedAttemptId,
                                                     GuidedPortalSyncReducer.buildJwxtGuidedResult(
                                                         headlineSuccess = "教务成绩同步完成",
-                                                        headlinePartial = "教务成绩同步完成",
+                                                        headlinePartial = "教务成绩部分同步完成",
                                                         rows = listOf(
                                                             GuidedSectionRow(
                                                                 label = "教务成绩",
@@ -1118,7 +1128,11 @@ fun SitPortalDialog(
                                                 )
                                             }
                                         } else {
-                                            val parsed = SitPortalParser.parseZhengfangGradesJson(payload)
+                                            val parsed = if (gradesPartial && SitPortalParser.isRawItemArrayEmpty(payload)) {
+                                                Result.failure(IllegalStateException("成绩数据未完整返回（接口存在后续页），请重试"))
+                                            } else {
+                                                SitPortalParser.parseZhengfangGradesJson(payload)
+                                            }
                                             if (isGuidedMode && requestGuidedAttemptId != null) {
                                                 parsed.onSuccess { list ->
                                                     activeGuidedJob?.cancel()
@@ -1127,17 +1141,22 @@ fun SitPortalDialog(
                                                         val res = latestViewModel.importPortalGrades(list)
                                                         if (guidedDisposed || guidedState.attemptId != requestGuidedAttemptId) return@launch
                                                         res.onSuccess { count ->
+                                                            val status = when {
+                                                                gradesPartial -> SecondClassSyncStatus.PARTIAL
+                                                                count > 0 -> SecondClassSyncStatus.COMPLETE
+                                                                else -> SecondClassSyncStatus.EMPTY
+                                                            }
                                                             guidedState = GuidedPortalSyncReducer.onSyncCompleted(
                                                                 guidedState,
                                                                 requestGuidedAttemptId,
                                                                 GuidedPortalSyncReducer.buildJwxtGuidedResult(
                                                                     headlineSuccess = "教务成绩同步完成",
-                                                                    headlinePartial = "教务成绩同步完成",
+                                                                    headlinePartial = "教务成绩部分同步完成",
                                                                     rows = listOf(
                                                                         GuidedSectionRow(
                                                                             label = "教务成绩",
-                                                                            status = if (count > 0) SecondClassSyncStatus.COMPLETE else SecondClassSyncStatus.EMPTY,
-                                                                            detail = if (count > 0) "已同步 $count 条成绩并更新绩点" else "暂无成绩记录（0 条）"
+                                                                            status = status,
+                                                                            detail = if (count > 0) "已同步 $count 条成绩并更新绩点$partialNote" else "暂无成绩记录（0 条）"
                                                                         )
                                                                     )
                                                                 )
@@ -1174,7 +1193,7 @@ fun SitPortalDialog(
                                                 parsed.onSuccess { list ->
                                                     scope.launch {
                                                         latestViewModel.importPortalGrades(list).onSuccess { count ->
-                                                            latestMessage("已同步 $count 条成绩并更新绩点")
+                                                            latestMessage("已同步 $count 条成绩并更新绩点$partialNote")
                                                         }.onFailure { err ->
                                                             latestMessage(err.message ?: "写入成绩数据失败，请重试")
                                                         }
