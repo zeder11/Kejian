@@ -341,6 +341,97 @@ class GuidedPortalSyncTest {
     }
 
     @Test
+    fun parseJwxtAllJsonCountsRawItemsForPaginationAndMarksMergedPagesComplete() {
+        val unscheduledRaw = """
+            {
+              "queriedXnm": "2026",
+              "queriedXqm": "3",
+              "schedule": { "ok": false, "error": "跳过" },
+              "exams": {
+                "ok": true,
+                "raw": "{\"totalResult\":3,\"totalPage\":1,\"currentPage\":1,\"items\":[{\"kcmc\":\"高等数学\",\"kssj\":\"2026-12-20(09:00-11:00)\",\"cdmc\":\"一教101\"},{\"kcmc\":\"体育\",\"kssj\":\"\"},{\"kcmc\":\"实验\",\"kssj\":\"待定\"}]}"
+              },
+              "grades": {
+                "ok": true,
+                "raw": "{\"totalResult\":2,\"totalPage\":2,\"currentPage\":2,\"items\":[{\"kcmc\":\"高等数学\",\"xf\":\"5.0\",\"cj\":\"92\",\"jd\":\"4.2\"},{\"kcmc\":\"大学英语\",\"xf\":\"3.0\",\"cj\":\"88\",\"jd\":\"3.7\"}]}"
+              }
+            }
+        """.trimIndent()
+        val complete = com.zeder11.kejian.sit.SitPortalParser.parseJwxtAllJson(
+            rawJson = unscheduledRaw,
+            settings = com.zeder11.kejian.data.SemesterSettings(firstWeekMonday = "2026-09-14"),
+            existingCourses = emptyList()
+        ).getOrThrow()
+        assertEquals(1, complete.exams.getOrThrow().size)
+        assertFalse(complete.examsPartial)
+        assertEquals(2, complete.grades.getOrThrow().size)
+        assertFalse(complete.gradesPartial)
+
+        val partialRaw = """
+            {
+              "queriedXnm": "2026",
+              "queriedXqm": "3",
+              "schedule": { "ok": false, "error": "跳过" },
+              "exams": {
+                "ok": true,
+                "raw": "{\"totalResult\":20,\"totalPage\":2,\"currentPage\":1,\"items\":[{\"kcmc\":\"高等数学\",\"kssj\":\"2026-12-20(09:00-11:00)\",\"cdmc\":\"一教101\"}]}"
+              },
+              "grades": { "ok": false, "error": "跳过" }
+            }
+        """.trimIndent()
+        val partial = com.zeder11.kejian.sit.SitPortalParser.parseJwxtAllJson(
+            rawJson = partialRaw,
+            settings = com.zeder11.kejian.data.SemesterSettings(firstWeekMonday = "2026-09-14"),
+            existingCourses = emptyList()
+        ).getOrThrow()
+        assertEquals(1, partial.exams.getOrThrow().size)
+        assertTrue(partial.examsPartial)
+
+        // P1-3 & P2-1: kejianPartial flag, totalResult=0 fallback to totalCount, data array, and contradictory empty items
+        assertTrue(
+            com.zeder11.kejian.sit.SitPortalParser.hasMoreZhengfangPages(
+                """{"kejianPartial":true,"totalResult":2,"totalPage":2,"currentPage":2,"items":[{"kcmc":"A"},{"kcmc":"B"}]}"""
+            )
+        )
+        assertTrue(
+            com.zeder11.kejian.sit.SitPortalParser.hasMoreZhengfangPages(
+                """{"totalResult":0,"totalCount":2,"items":[{"kcmc":"A"}]}"""
+            )
+        )
+        assertTrue(
+            com.zeder11.kejian.sit.SitPortalParser.hasMoreZhengfangPages(
+                """{"data":[{"kcmc":"A"}],"totalResult":2,"totalPage":2,"currentPage":1}"""
+            )
+        )
+        assertFalse(
+            com.zeder11.kejian.sit.SitPortalParser.hasMoreZhengfangPages(
+                """{"data":[{"kcmc":"A"},{"kcmc":"B"}],"totalResult":2,"totalPage":2,"currentPage":2}"""
+            )
+        )
+        assertTrue(com.zeder11.kejian.sit.SitPortalParser.isExplicitEmptyItems("""{"data":[]}"""))
+        assertFalse(com.zeder11.kejian.sit.SitPortalParser.isExplicitEmptyItems("""{"items":[],"totalResult":20}"""))
+
+        val contradictoryEmptyRaw = """
+            {
+              "queriedXnm": "2026",
+              "queriedXqm": "3",
+              "schedule": { "ok": false, "error": "跳过" },
+              "exams": { "ok": true, "raw": "{\"items\":[],\"totalResult\":20}" },
+              "grades": { "ok": true, "raw": "{\"data\":[]}" }
+            }
+        """.trimIndent()
+        val contradictory = com.zeder11.kejian.sit.SitPortalParser.parseJwxtAllJson(
+            rawJson = contradictoryEmptyRaw,
+            settings = com.zeder11.kejian.data.SemesterSettings(firstWeekMonday = "2026-09-14"),
+            existingCourses = emptyList()
+        ).getOrThrow()
+        assertTrue(contradictory.exams.isFailure)
+        assertTrue(contradictory.grades.isSuccess)
+        assertTrue(contradictory.grades.getOrThrow().isEmpty())
+        assertFalse(contradictory.gradesPartial)
+    }
+
+    @Test
     fun windowResyncLeadTimeSchedulesBeforeFourteenDayHorizonExpires() {
         val now = java.time.LocalDateTime.of(2026, 11, 25, 19, 0)
         val zone = java.time.ZoneId.of("Asia/Shanghai")

@@ -124,4 +124,37 @@ class SitJsScriptsTest {
         assertTrue(enrichFn.contains("readLines(doc).lines.indexOf('活动信息') >= 0"))
         assertTrue(enrichFn.contains("closeDetailPopup(doc);"))
     }
+
+    @Test
+    fun jwxtExamAndGradeScriptsShareAutoPaginationHelper() {
+        val scripts = listOf(
+            SitJsScripts.fetchExamsAsync,
+            SitJsScripts.fetchGradesAsync,
+            SitJsScripts.fetchJwxtAllAsync
+        )
+        val helper = scripts.first()
+            .substringAfter("async function fetchPagedJwxt(")
+            .substringBefore("return { kind: 'ok', raw: JSON.stringify(merged) };")
+        assertTrue(helper.contains("queryModel.currentPage="))
+        assertTrue(helper.contains("function postWithBudget("))
+        assertTrue(helper.contains("if (totalPage > 0 && page > totalPage) break;"))
+        assertTrue(helper.contains("if (totalResult > 0 && allItems.length >= totalResult) break;"))
+        assertTrue(helper.contains("if (returnedPage > 0 && returnedPage !== page)"))
+        assertTrue(helper.contains("if (seenPageSigs.has(pageSig))"))
+        assertTrue(helper.contains("merged.kejianPartial = true;"))
+        assertTrue(helper.contains("Array.isArray(firstObj.data)"))
+        assertTrue(helper.contains("currentPage: lastCompletedPage"))
+        for ((index, script) in scripts.withIndex()) {
+            assertTrue(script.contains("async function fetchPagedJwxt(" + helper))
+            val expectedCalls = if (index == scripts.lastIndex) 3 else 2
+            assertEquals(expectedCalls, Regex("""fetchPagedJwxt\(""").findAll(script).count())
+        }
+
+        for (standalone in listOf(SitJsScripts.fetchExamsAsync, SitJsScripts.fetchGradesAsync)) {
+            assertTrue(standalone.contains("headerMatchesKind"))
+            val authBlock = standalone.substringAfter("if (outcome.kind === 'auth') {")
+                .substringBefore("if (outcome.kind === 'http_error')")
+            assertFalse(authBlock.contains("readDomGrid"))
+        }
+    }
 }
