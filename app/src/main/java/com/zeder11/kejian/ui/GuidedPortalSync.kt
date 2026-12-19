@@ -4,12 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -17,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -27,11 +26,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.zeder11.kejian.BuildConfig
 import com.zeder11.kejian.data.ScheduleRepository
 import com.zeder11.kejian.data.SitPortalUrls
 import com.zeder11.kejian.logic.CampusLogic
@@ -40,6 +48,8 @@ import com.zeder11.kejian.sit.EcardFetchStatus
 import com.zeder11.kejian.sit.ParsedJwxtAll
 import com.zeder11.kejian.sit.ParsedSecondClassAll
 import com.zeder11.kejian.sit.PortalSyncOrigin
+import com.zeder11.kejian.sit.JwxtSection
+import com.zeder11.kejian.sit.LocalExamTimes
 import com.zeder11.kejian.sit.SecondClassSyncStatus
 import com.zeder11.kejian.sit.SitJsScripts
 import com.zeder11.kejian.sit.SitLoginPage
@@ -152,7 +162,10 @@ data class GuidedSectionRow(
     val label: String,
     val status: SecondClassSyncStatus,
     val detail: String,
-    val badgeOverride: String? = null
+    val badgeOverride: String? = null,
+    val examDiagnostic: String = "",
+    val localExamTimes: LocalExamTimes? = null,
+    val overview: String? = null
 )
 
 data class GuidedSecondClassResult(
@@ -171,7 +184,8 @@ data class GuidedSyncState(
     val statusDetail: String = "正在连接学校系统…",
     val errorHost: String? = null,
     val result: GuidedSecondClassResult? = null,
-    val failureMessage: String? = null
+    val failureMessage: String? = null,
+    val failedExamTimes: LocalExamTimes? = null
 )
 
 internal data class PortalRecoveryGuardState(
@@ -303,6 +317,11 @@ internal object GuidedPortalSyncReducer {
         task: GuidedPortalTask = GuidedPortalTask.SECOND_CLASS_ALL,
         allowPortalAutoHop: Boolean = true
     ): GuidedSyncState {
+        if (!state.manualWebMode) {
+            // A late redirect cannot revive a timed-out attempt or dismiss a completed report.
+            if (state.phase in setOf(GuidedSyncPhase.NETWORK_ERROR, GuidedSyncPhase.FAILED, GuidedSyncPhase.RESULT)) return state
+            if (PortalFlow.isVpnLanding(url)) return PortalFlow.vpnRedirect(state, task)
+        }
         val needsManualStep = SitLoginPage.matches(url) ||
             (task == GuidedPortalTask.ECARD_SYNC && PortalSyncOrigin.isEcardLogin(url)) ||
             (task.isJwxtTask && PortalSyncOrigin.isJwxtLogin(url))
@@ -380,6 +399,7 @@ internal object GuidedPortalSyncReducer {
         state.copy(
             autoTriggeredAttemptId = state.attemptId,
             phase = GuidedSyncPhase.SYNCING,
+            failedExamTimes = null,
             errorHost = null,
             result = null,
             failureMessage = null,
@@ -394,6 +414,7 @@ internal object GuidedPortalSyncReducer {
         if (resultAttemptId != state.attemptId) return state
         return state.copy(
             phase = GuidedSyncPhase.RESULT,
+            failedExamTimes = null,
             result = result,
             failureMessage = null,
             errorHost = null
@@ -403,12 +424,14 @@ internal object GuidedPortalSyncReducer {
     fun onSyncFailed(
         state: GuidedSyncState,
         resultAttemptId: Long,
-        message: String
+        message: String,
+        localExamTimes: LocalExamTimes? = null
     ): GuidedSyncState {
         if (resultAttemptId != state.attemptId) return state
         return state.copy(
             phase = GuidedSyncPhase.FAILED,
             failureMessage = message,
+            failedExamTimes = localExamTimes,
             result = null
         )
     }
@@ -416,6 +439,7 @@ internal object GuidedPortalSyncReducer {
     fun onNetworkError(state: GuidedSyncState, host: String): GuidedSyncState =
         state.copy(
             phase = GuidedSyncPhase.NETWORK_ERROR,
+            failedExamTimes = null,
             errorHost = host,
             failureMessage = null
         )
@@ -478,19 +502,21 @@ internal object GuidedPortalSyncReducer {
         val recordsStatus = parsed.records.status
         val recordsTotal = parsed.records.data?.records?.size ?: 0
         val recordsAdded = batch.recordsOutcome?.addedCount ?: 0
+        val recordsUpdated = batch.recordsOutcome?.updatedCount ?: 0
         val recordsDetail = when (recordsStatus) {
             SecondClassSyncStatus.EMPTY -> "学校暂无已认定明细（0 条）"
             SecondClassSyncStatus.PARTIAL -> "已同步 $recordsTotal 条（列表分页未取全）"
             SecondClassSyncStatus.COMPLETE -> {
-                if (recordsAdded > 0) "共 $recordsTotal 条，本次新增 $recordsAdded 条"
-                else "共 $recordsTotal 条，已是最新"
+                if (recordsAdded == 0 && recordsUpdated == 0) "共 $recordsTotal 条，已是最新"
+                else "共 $recordsTotal 条 · 新增 $recordsAdded · 更新 $recordsUpdated"
             }
             SecondClassSyncStatus.FAILED -> parsed.records.errorMessage ?: "未能加载认定明细"
         }
         val recordsPart = when (recordsStatus) {
             SecondClassSyncStatus.EMPTY -> "明细 0 条"
             SecondClassSyncStatus.PARTIAL -> "明细 $recordsTotal 条(部分)"
-            SecondClassSyncStatus.COMPLETE -> if (recordsAdded > 0) "明细 $recordsTotal 条(+$recordsAdded)" else "明细 $recordsTotal 条"
+            SecondClassSyncStatus.COMPLETE -> if (recordsAdded + recordsUpdated > 0)
+                "明细 $recordsTotal 条（新增 $recordsAdded，更新 $recordsUpdated）" else "明细 $recordsTotal 条"
             SecondClassSyncStatus.FAILED -> "明细失败"
         }
 
@@ -575,7 +601,7 @@ internal object GuidedPortalSyncReducer {
             headline = headline,
             switchedAccount = false,
             sections = rows,
-            summaryMessage = rows.joinToString(" · ") { "${it.label}：${it.detail}" }
+            summaryMessage = rows.joinToString(" · ") { "${it.label} · ${it.overview ?: it.detail}" }
         )
     }
 
@@ -589,7 +615,7 @@ internal object GuidedPortalSyncReducer {
 
         fun billRow(label: String, status: EcardFetchStatus, added: Int? = null): GuidedSectionRow = when (status) {
             EcardFetchStatus.COMPLETE -> {
-                val extra = if (added != null && added > 0) "（本次新增 $added 条）" else ""
+                val extra = if (added != null && added > 0) "（两月合计新增 $added 条）" else ""
                 GuidedSectionRow(label, SecondClassSyncStatus.COMPLETE, "已查完$extra")
             }
             EcardFetchStatus.PARTIAL -> GuidedSectionRow(label, SecondClassSyncStatus.PARTIAL, "仅同步部分流水")
@@ -599,12 +625,14 @@ internal object GuidedPortalSyncReducer {
 
         val currentBillRow = billRow("本月流水", summary.sections.currentBills, summary.outcome.addedRecords)
         val prevBillRow = billRow("上月流水", summary.sections.previousBills)
-        val elecRow = when (summary.sections.electricity) {
-            EcardFetchStatus.COMPLETE -> {
-                val kwh = CampusLogic.formatDecimal(summary.outcome.syncedElectricityKwh ?: 0.0)
+        val elecRow = if (summary.outcome.electricityWriteRejected) {
+            GuidedSectionRow("宿舍余电", SecondClassSyncStatus.FAILED, "宿舍绑定已变更，余电未更新")
+        } else when (summary.sections.electricity) {
+            EcardFetchStatus.COMPLETE -> summary.outcome.syncedElectricityKwh?.let { value ->
+                val kwh = CampusLogic.formatDecimal(value)
                 val room = summary.outcome.electricityRoomLabel?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
                 GuidedSectionRow("宿舍余电", SecondClassSyncStatus.COMPLETE, "余电 $kwh 度$room")
-            }
+            } ?: GuidedSectionRow("宿舍余电", SecondClassSyncStatus.FAILED, "余电未更新")
             EcardFetchStatus.PARTIAL -> GuidedSectionRow("宿舍余电", SecondClassSyncStatus.PARTIAL, "仅同步部分余电信息")
             EcardFetchStatus.SKIPPED -> GuidedSectionRow("宿舍余电", SecondClassSyncStatus.EMPTY, "未绑定宿舍，已跳过", badgeOverride = "未绑定")
             EcardFetchStatus.FAILED -> GuidedSectionRow("宿舍余电", SecondClassSyncStatus.FAILED, "余电查询失败")
@@ -649,7 +677,8 @@ internal fun GuidedSecondClassOverlay(
     task: GuidedPortalTask = GuidedPortalTask.SECOND_CLASS_ALL,
     hasPendingSchedulePreview: Boolean = false,
     onOpenSchedulePreview: (() -> Unit)? = null,
-    onOpenPortalRecovery: (() -> Unit)? = null
+    onOpenPortalRecovery: (() -> Unit)? = null,
+    onRetrySection: ((JwxtSection) -> Unit)? = null
 ) {
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -673,7 +702,18 @@ internal fun GuidedSecondClassOverlay(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    GuidedStepIndicator(phase = state.phase, systemName = task.systemName)
+                    val failureTitle = if (state.phase == GuidedSyncPhase.FAILED) {
+                        PortalFlow.failureTitle(state.failureMessage)
+                    } else null
+                    // A failed connection or request never reached the completion step.
+                    if (failureTitle != null || state.phase == GuidedSyncPhase.NETWORK_ERROR) {
+                        if (failureTitle != "同步未完成") {
+                            Text("同步未完成", style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    } else {
+                        GuidedStepIndicator(phase = state.phase, systemName = task.systemName)
+                    }
 
                     when (state.phase) {
                         GuidedSyncPhase.CONNECTING, GuidedSyncPhase.SYNCING -> {
@@ -685,7 +725,7 @@ internal fun GuidedSecondClassOverlay(
                             )
                             Text(
                                 text = if (landingStalled && state.phase == GuidedSyncPhase.CONNECTING) {
-                                    "页面未自动跳转至${task.systemName}，可能存在学校公告或登录提示，可点击「重试」或「查看网页」。"
+                                    "门户未跳转到${task.systemName}。可点「查看网页」处理公告或登录提示。${PortalFlow.NETWORK_HINT}"
                                 } else {
                                     state.statusDetail
                                 },
@@ -706,6 +746,7 @@ internal fun GuidedSecondClassOverlay(
                         GuidedSyncPhase.RESULT -> {
                             val res = state.result
                             if (res != null) {
+                                val showCounts = remember(res) { mutableStateOf(false) }
                                 val (icon, tint) = when (res.tone) {
                                     GuidedResultTone.SUCCESS -> Icons.Filled.CheckCircle to MaterialTheme.colorScheme.primary
                                     GuidedResultTone.PARTIAL -> Icons.Filled.Info to MaterialTheme.colorScheme.tertiary
@@ -728,7 +769,24 @@ internal fun GuidedSecondClassOverlay(
                                             if (idx > 0) {
                                                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                                             }
-                                            GuidedSectionResultRow(row)
+                                            GuidedSectionResultRow(row, showCounts.value)
+                                            if (task == GuidedPortalTask.JWXT_ALL && onRetrySection != null &&
+                                                row.badgeOverride == null && row.status in setOf(SecondClassSyncStatus.FAILED, SecondClassSyncStatus.PARTIAL)
+                                            ) {
+                                                JwxtSection.entries.find { it.label == row.label }?.let { section ->
+                                                    TextButton(onClick = { onRetrySection(section) }) {
+                                                        Text("仅重试${section.label}")
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (res.sections.any { it.overview != null }) {
+                                            TextButton(
+                                                onClick = { showCounts.value = !showCounts.value },
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(if (showCounts.value) "收起详细统计" else "查看详细统计")
+                                            }
                                         }
                                     }
                                 }
@@ -768,7 +826,7 @@ internal fun GuidedSecondClassOverlay(
                                 modifier = Modifier.size(44.dp)
                             )
                             Text(
-                                text = "同步未完成",
+                                text = failureTitle ?: "同步未完成",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -778,6 +836,12 @@ internal fun GuidedSecondClassOverlay(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
                             )
+                            LocalExamTimeButton(state.failedExamTimes)
+                            if (task == GuidedPortalTask.JWXT_ALL && onRetrySection != null) {
+                                JwxtSection.entries.forEach { section ->
+                                    TextButton(onClick = { onRetrySection(section) }) { Text("仅重试${section.label}") }
+                                }
+                            }
                             if (task.usesPortalHop && onOpenPortalRecovery != null) {
                                 Button(
                                     onClick = onOpenPortalRecovery,
@@ -827,7 +891,7 @@ internal fun GuidedSecondClassOverlay(
                             )
                             val hostLabel = state.errorHost?.takeIf { it.isNotBlank() } ?: task.hostLabel
                             Text(
-                                text = "无法直连 $hostLabel：校外访问${task.systemName}需连接校园网或先开启 EasyConnect VPN，也可切到融合门户 / WebVPN 手动访问。",
+                                text = state.failureMessage ?: PortalFlow.networkMessage(hostLabel),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
@@ -847,7 +911,7 @@ internal fun GuidedSecondClassOverlay(
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                TextButton(onClick = onOpenWebVpnManual) { Text("试 WebVPN（手动）") }
+                                TextButton(onClick = onOpenWebVpnManual) { Text("打开融合门户") }
                                 TextButton(onClick = onSwitchToWeb) { Text("查看网页") }
                             }
                         }
@@ -886,7 +950,60 @@ private fun GuidedStepIndicator(phase: GuidedSyncPhase, systemName: String) {
 }
 
 @Composable
-private fun GuidedSectionResultRow(row: GuidedSectionRow) {
+internal fun LocalExamTimeButton(times: LocalExamTimes?) {
+    if (!BuildConfig.DEBUG || times == null || !times.hasSamples) return
+    val open = remember(times) { mutableStateOf(false) }
+    TextButton(onClick = { open.value = true }) { Text("仅本机查看异常时间") }
+    if (!open.value) return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, times) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) open.value = false
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    AlertDialog(
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { open.value = false },
+        title = { Text("未识别的考试时间") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                times.forDisplay().forEach { value ->
+                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                        Text(value, modifier = Modifier.fillMaxWidth().padding(12.dp))
+                    }
+                }
+                Text("仅本机显示本次查询中的异常时间，最多 5 种。不会写入日志、备份或剪贴板。",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = { open.value = false }) { Text("关闭") } }
+    )
+}
+
+@Composable
+internal fun ExamDiagnosticButton(diagnostic: String) {
+    if (!BuildConfig.DEBUG || diagnostic.isBlank()) return
+    val open = remember(diagnostic) { mutableStateOf(false) }
+    TextButton(onClick = { open.value = true }) { Text("查看脱敏诊断") }
+    if (open.value) {
+        AlertDialog(
+            onDismissRequest = { open.value = false },
+            title = { Text("考试安排 · 脱敏诊断") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(diagnostic)
+                    Text("只统计本次返回的字段类型和缺失情况，不保存诊断记录。", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = { TextButton(onClick = { open.value = false }) { Text("关闭") } }
+        )
+    }
+}
+
+@Composable
+private fun GuidedSectionResultRow(row: GuidedSectionRow, showCounts: Boolean) {
     val (badgeText, badgeBg, badgeFg) = when (row.status) {
         SecondClassSyncStatus.COMPLETE -> Triple(
             "已完成",
@@ -894,7 +1011,7 @@ private fun GuidedSectionResultRow(row: GuidedSectionRow) {
             MaterialTheme.colorScheme.primary
         )
         SecondClassSyncStatus.EMPTY -> Triple(
-            "空列表",
+            row.badgeOverride ?: "空列表",
             MaterialTheme.colorScheme.surfaceVariant,
             MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -909,29 +1026,27 @@ private fun GuidedSectionResultRow(row: GuidedSectionRow) {
             MaterialTheme.colorScheme.onErrorContainer
         )
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(row.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                row.detail,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                row.label, modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium
             )
+            Surface(color = badgeBg, shape = RoundedCornerShape(8.dp)) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = badgeFg,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
-        Spacer(Modifier.width(8.dp))
-        Surface(
-            color = badgeBg,
-            shape = RoundedCornerShape(8.dp)
-        ) {
-            Text(
-                text = badgeText,
-                style = MaterialTheme.typography.labelSmall,
-                color = badgeFg,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-            )
-        }
+        Text(
+            if (showCounts) row.detail else row.overview ?: row.detail,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        ExamDiagnosticButton(row.examDiagnostic)
+        LocalExamTimeButton(row.localExamTimes)
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -35,7 +36,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,18 +43,33 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.LaunchedEffect
+import androidx.lifecycle.viewmodel.compose.viewModel as composeViewModel
+import com.zeder11.kejian.logic.ClassOccurrence
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.CourseKind
 import com.zeder11.kejian.data.CourseTodoEntity
 import com.zeder11.kejian.data.PeriodTime
 import com.zeder11.kejian.data.SessionEntity
 import com.zeder11.kejian.data.SessionExceptionEntity
-import kotlinx.coroutines.launch
 import java.time.LocalDate
+
+private class LocationDraft(initial: String, val expected: String) : EditorDraft {
+    var value by mutableStateOf(initial)
+    override fun currentInput() = value.trim()
+    override val progress = EditorProgress(currentInput())
+}
+
+private class TodoDraft(val original: CourseTodoEntity?) : EditorDraft {
+    var title by mutableStateOf(original?.title.orEmpty())
+    var due by mutableStateOf(original?.dueDate.orEmpty())
+    override fun currentInput() = title.trim() to editorDate(due)
+    override val progress = EditorProgress(currentInput())
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun CourseDetailSheet(
+internal fun CourseDetailSheet(
     course: CourseEntity,
     sessions: List<SessionEntity>,
     periods: List<PeriodTime>,
@@ -64,27 +79,39 @@ fun CourseDetailSheet(
     courseTodos: List<CourseTodoEntity> = emptyList(),
     onSaveTodo: suspend (title: String, dueDate: String, existing: CourseTodoEntity?) -> Result<Unit> = { _, _, _ -> Result.success(Unit) },
     onToggleTodo: (CourseTodoEntity) -> Unit = {},
-    onDeleteTodo: (String) -> Unit = {},
-    onCancelSingleSession: () -> Unit = {},
-    onChangeSingleLocation: (String) -> Unit = {},
+    onDeleteTodo: suspend (String) -> Result<Unit> = { Result.success(Unit) },
+    onCancelSingleSession: suspend () -> Result<Unit> = { Result.success(Unit) },
+    onChangeSingleLocation: suspend (String, String) -> Result<Unit> = { _, _ -> Result.success(Unit) },
     onDismiss: () -> Unit,
-    onEdit: () -> Unit
+    onEdit: () -> Unit,
+    editors: RootEditors = composeViewModel(),
+    overlapping: List<ClassOccurrence> = emptyList(),
+    onSelectOverlap: (ClassOccurrence) -> Unit = {}
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var showLocationDialog by remember { mutableStateOf(false) }
-    var showTodoDialog by remember { mutableStateOf(false) }
-    var editingTodo by remember { mutableStateOf<CourseTodoEntity?>(null) }
-    val scope = rememberCoroutineScope()
+    val owner = editors.detail
+    fun canNavigate() = editors.detail === owner && editors.active == null
+    fun openHere(next: EditorDraft) {
+        if (canNavigate()) editors.open(next)
+    }
+    val draft = editors.active
+    val updatingSession = draft?.progress?.writing == true
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { it != SheetValue.Hidden || editors.active == null }
+    )
+    val scroll = rememberScrollState()
+    LaunchedEffect(selectedSession?.id) { scroll.scrollTo(0) }
 
+    var adjustmentFeedback by remember(selectedDate, selectedSession?.id) { mutableStateOf<String?>(null) }
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (canNavigate()) onDismiss() },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scroll)
                 .navigationBarsPadding()
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 22.dp),
@@ -121,6 +148,24 @@ fun CourseDetailSheet(
             val meta = listOf(locText, course.teacher).filter { it.isNotBlank() }.joinToString(" · ")
             if (meta.isNotBlank()) {
                 Text(meta, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+
+            // A narrow overlap column is hard to hit. Any of the overlapping cards can
+            // take the student to the intended course without another precision tap.
+            if (overlapping.isNotEmpty()) {
+                Column(Modifier.fillMaxWidth()) {
+                    Text("同一时段还有", style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    overlapping.forEach { other ->
+                        TextButton(
+                            onClick = { if (canNavigate()) onSelectOverlap(other) },
+                            enabled = !updatingSession,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("${other.start}–${other.end}  ${other.course.name}", modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                }
             }
 
             if (course.courseCode.isNotBlank() || course.teachingClass.isNotBlank()) {
@@ -196,8 +241,7 @@ fun CourseDetailSheet(
                             modifier = Modifier.weight(1f)
                         )
                         TextButton(onClick = {
-                            editingTodo = null
-                            showTodoDialog = true
+                            openHere(TodoDraft(null))
                         }) {
                             Text("记一条待办")
                         }
@@ -218,15 +262,14 @@ fun CourseDetailSheet(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        editingTodo = todo
-                                        showTodoDialog = true
+                                        openHere(TodoDraft(todo))
                                     }
                                     .padding(vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Checkbox(
                                     checked = todo.completed,
-                                    onCheckedChange = { onToggleTodo(todo) }
+                                    onCheckedChange = { if (canNavigate()) onToggleTodo(todo) }
                                 )
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
@@ -243,7 +286,7 @@ fun CourseDetailSheet(
                                         )
                                     }
                                 }
-                                TextButton(onClick = { onDeleteTodo(todo.id) }) {
+                                TextButton(onClick = { openHere(ConfirmationDraft(todo)) }) {
                                     Text("删除")
                                 }
                             }
@@ -266,17 +309,22 @@ fun CourseDetailSheet(
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                             OutlinedButton(
-                                onClick = onCancelSingleSession,
+                                enabled = !updatingSession,
+                                onClick = { openHere(ConfirmationDraft(selectedSession, closeDetailOnSuccess = true)) },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text("仅本次停课")
                             }
                             OutlinedButton(
-                                onClick = { showLocationDialog = true },
+                                enabled = !updatingSession,
+                                onClick = { openHere(LocationDraft(effectiveLoc, sessionException?.overrideLocation.orEmpty())) },
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(if (overrideLoc.isNotBlank()) "改回/换教室" else "临时改教室")
                             }
+                        }
+                        adjustmentFeedback?.let { text ->
+                            Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                         }
                     }
                 }
@@ -284,67 +332,131 @@ fun CourseDetailSheet(
 
             Spacer(Modifier.height(4.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                TextButton(onClick = onDismiss, modifier = Modifier.weight(1f)) {
+                TextButton(onClick = { if (canNavigate()) onDismiss() }, enabled = !updatingSession, modifier = Modifier.weight(1f)) {
                     Text("关闭")
                 }
-                Button(onClick = onEdit, modifier = Modifier.weight(1f)) {
+                Button(onClick = { if (canNavigate()) onEdit() }, enabled = !updatingSession, modifier = Modifier.weight(1f)) {
                     Text("编辑课程")
                 }
             }
         }
     }
 
-    if (showLocationDialog && selectedDate != null) {
-        var customLocation by remember {
-            mutableStateOf(sessionException?.overrideLocation?.ifBlank { course.location } ?: course.location)
-        }
+    if (draft is ConfirmationDraft<*> && draft.target is SessionEntity && selectedDate != null && selectedSession != null) {
+        val action = rememberEditorActions({ editors.close(draft) }, draft.progress, draft::currentInput)
         AlertDialog(
-            onDismissRequest = { showLocationDialog = false },
-            title = { Text("${selectedDate.monthValue}月${selectedDate.dayOfMonth}日 临时改教室") },
+            onDismissRequest = action::requestDismiss,
+            title = { Text("仅本次停课？") },
             text = {
-                OutlinedTextField(
-                    value = customLocation,
-                    onValueChange = { customLocation = it },
-                    label = { Text("当天上课教室") },
-                    placeholder = { Text("例如：阶梯教室 102") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text("${course.name} · ${selectedDate.monthValue}月${selectedDate.dayOfMonth}日第 ${selectedSession.startPeriod}–${selectedSession.endPeriod} 节")
+                    Text("本次不再显示或提醒，其他周不变。可在「调休」中恢复。")
+                    if (action.failure != null) EditorErrorBanner("停课保存失败，请重试")
+                }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    showLocationDialog = false
-                    onChangeSingleLocation(customLocation)
-                }) { Text("保存") }
+                TextButton(enabled = !action.saving, onClick = {
+                    action.submit(true) { editors.save(draft, onCancelSingleSession) }
+                }) { Text("确认停课") }
+            },
+            dismissButton = {
+                TextButton(enabled = !action.saving, onClick = action::requestDismiss) { Text("照常上课") }
+            }
+        )
+    }
+
+    if (draft is LocationDraft && selectedDate != null) {
+        var customLocation by draft::value
+        val editor = rememberEditorActions({ editors.close(draft) }, draft.progress, draft::currentInput)
+        fun applyLocation(value: String) {
+            val location = value.trim().takeUnless { it == course.location.trim() }.orEmpty()
+            editor.submit(true) {
+                editors.save(draft) { onChangeSingleLocation(draft.expected, location) }.onSuccess {
+                    adjustmentFeedback = if (location.isEmpty()) "已恢复默认教室" else "当日教室已临时改至 $location"
+                }
+            }
+        }
+        AlertDialog(
+            onDismissRequest = editor::requestDismiss,
+            title = { Text("${selectedDate.monthValue}月${selectedDate.dayOfMonth}日 临时改教室") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    OutlinedTextField(
+                        value = customLocation,
+                        onValueChange = { customLocation = it },
+                        enabled = !editor.saving,
+                        label = { Text("当天上课教室") },
+                        placeholder = { Text("例如：阶梯教室 102") },
+                        supportingText = { Text("只改当天，留空恢复默认教室") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    EditorErrorBanner(editor.failure)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { applyLocation(customLocation) }, enabled = !editor.saving) { Text("保存") }
             },
             dismissButton = {
                 Row {
-                    if (!sessionException?.overrideLocation.isNullOrBlank()) {
-                        TextButton(onClick = {
-                            showLocationDialog = false
-                            onChangeSingleLocation("")
-                        }) { Text("恢复默认") }
+                    if (draft.expected.isNotBlank()) {
+                        TextButton(onClick = { applyLocation("") }, enabled = !editor.saving) { Text("恢复默认") }
                     }
-                    TextButton(onClick = { showLocationDialog = false }) { Text("取消") }
+                    TextButton(onClick = editor::requestDismiss, enabled = !editor.saving) { Text("取消") }
                 }
             }
         )
     }
 
-    if (showTodoDialog) {
-        val currentEditing = editingTodo
-        var todoTitle by remember(currentEditing?.id) { mutableStateOf(currentEditing?.title.orEmpty()) }
-        var todoDueDate by remember(currentEditing?.id) { mutableStateOf(currentEditing?.dueDate.orEmpty()) }
-        var todoError by remember(currentEditing?.id) { mutableStateOf<String?>(null) }
+    if (draft is ConfirmationDraft<*> && draft.target is CourseTodoEntity) {
+        val todo = draft.target
+        val action = rememberEditorActions({ editors.close(draft) }, draft.progress, draft::currentInput)
+        AlertDialog(
+            onDismissRequest = action::requestDismiss,
+            title = { Text("删除这条待办？") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(todo.title)
+                    if (todo.dueDate.isNotBlank()) Text("截止：${todo.dueDate}")
+                    if (action.failure != null) EditorErrorBanner("删除失败，请重试")
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !action.saving, onClick = {
+                    action.submit(true) {
+                        editors.save(draft) { onDeleteTodo(todo.id) }
+                    }
+                }) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(enabled = !action.saving, onClick = action::requestDismiss) { Text("保留待办") }
+            }
+        )
+    }
+
+    if (draft is TodoDraft) {
+        val currentEditing = draft.original
+        var todoTitle by draft::title
+        var todoDueDate by draft::due
+        val editor = rememberEditorActions({ editors.close(draft) }, draft.progress, draft::currentInput)
+        val todoError = when {
+            todoTitle.isBlank() -> EditorError(EditorField.NAME, "请填写作业或待办内容")
+            todoDueDate.isNotBlank() && runCatching { LocalDate.parse(editorDate(todoDueDate)) }.isFailure ->
+                EditorError(EditorField.DATE, "请选择截止日期，或留空")
+            else -> null
+        }
         val today = remember { LocalDate.now() }
         AlertDialog(
-            onDismissRequest = { showTodoDialog = false },
+            onDismissRequest = editor::requestDismiss,
             title = { Text(if (currentEditing == null) "记一条课程待办" else "编辑课程待办") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    EditorErrorBanner(editor.failure ?: todoError?.message?.takeIf { editor.attempted })
                     OutlinedTextField(
                         value = todoTitle,
-                        onValueChange = { todoTitle = it; todoError = null },
+                        onValueChange = { todoTitle = it },
+                        enabled = !editor.saving,
+                        isError = editor.attempted && todoError?.field == EditorField.NAME,
                         label = { Text("作业或待办内容") },
                         placeholder = { Text("例如：实验报告 1 / 预习第三章") },
                         singleLine = true,
@@ -362,42 +474,30 @@ fun CourseDetailSheet(
                         ).forEach { (label, dateVal) ->
                             FilterChip(
                                 selected = todoDueDate.trim() == dateVal,
-                                onClick = { todoDueDate = dateVal; todoError = null },
+                                onClick = { todoDueDate = dateVal },
+                                enabled = !editor.saving,
                                 label = { Text(label) }
                             )
                         }
                     }
-                    OutlinedTextField(
-                        value = todoDueDate,
-                        onValueChange = { todoDueDate = it; todoError = null },
-                        label = { Text("截止日期（YYYY-MM-DD，选填）") },
-                        placeholder = { Text(today.plusDays(3).toString()) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                    EditorScheduleField(
+                        EditorField.DATE, todoDueDate, { todoDueDate = it },
+                        "截止日期（YYYY-MM-DD，选填）", today.plusDays(3).toString(),
+                        todoError?.takeIf { editor.attempted }, !editor.saving
                     )
-                    if (todoError != null) {
-                        Text(
-                            todoError.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    scope.launch {
-                        val res = onSaveTodo(todoTitle, todoDueDate, currentEditing)
-                        if (res.isSuccess) {
-                            showTodoDialog = false
-                        } else {
-                            todoError = res.exceptionOrNull()?.message ?: "保存失败"
-                        }
+                TextButton(enabled = !editor.saving, onClick = {
+                    editor.submit(todoError == null) {
+                        val title = todoTitle
+                        val dueDate = editorDate(todoDueDate)
+                        editors.save(draft) { onSaveTodo(title, dueDate, currentEditing) }
                     }
                 }) { Text("保存待办") }
             },
             dismissButton = {
-                TextButton(onClick = { showTodoDialog = false }) { Text("取消") }
+                TextButton(onClick = editor::requestDismiss, enabled = !editor.saving) { Text("取消") }
             }
         )
     }

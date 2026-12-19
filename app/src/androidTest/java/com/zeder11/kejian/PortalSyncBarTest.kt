@@ -6,6 +6,12 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import com.zeder11.kejian.ui.GuidedPortalTask
+import com.zeder11.kejian.ui.GuidedPortalSyncReducer
+import com.zeder11.kejian.ui.JwxtSyncReport
+import com.zeder11.kejian.sit.JwxtReadStats
+import com.zeder11.kejian.sit.JwxtSection
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.zeder11.kejian.sit.SecondClassSyncStatus
 import com.zeder11.kejian.ui.GuidedResultTone
@@ -23,6 +29,32 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PortalSyncBarTest {
+    @Test
+    fun guidedJwxtOverviewKeepsWarningsAndAllowsOneSectionRetry() {
+        var retried: JwxtSection? = null
+        val exams = JwxtSyncReport.counts(JwxtSection.EXAMS, JwxtReadStats(2, 1, pendingExams = 1), 0, 0, 1)
+        val grades = JwxtSyncReport.counts(JwxtSection.GRADES, JwxtReadStats(2, 1), 1, 0, 0)
+        val result = GuidedPortalSyncReducer.buildJwxtGuidedResult("完成", "教务部分同步完成", listOf(exams, grades))
+        rule.setContent {
+            GuidedSecondClassOverlay(
+                state = GuidedSyncState(phase = GuidedSyncPhase.RESULT, result = result),
+                landingStalled = false, easyConnectInstalled = false, task = GuidedPortalTask.JWXT_ALL,
+                onDone = {}, onRetry = {}, onSwitchToWeb = {}, onOpenEasyConnect = {}, onOpenWebVpnManual = {},
+                onRetrySection = { retried = it }
+            )
+        }
+        rule.onNodeWithText("教务部分同步完成").assertExists()
+        rule.onNodeWithText("1 场暂未公布考试时间", substring = true).assertExists()
+        rule.onNodeWithText("1 条成绩字段无法识别", substring = true).assertExists()
+        rule.onNodeWithText("返回 2", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("查看详细统计").performScrollTo().performClick()
+        rule.onNodeWithText("返回 2 · 解析 1 · 跳过 1", substring = true).assertExists()
+        rule.onNodeWithText("收起详细统计").performScrollTo().performClick()
+        rule.onNodeWithText("仅重试考试安排").assertDoesNotExist()
+        rule.onNodeWithText("仅重试教务成绩").performScrollTo().performClick()
+        rule.runOnIdle { assertEquals(JwxtSection.GRADES, retried) }
+    }
+
     @get:Rule
     val rule = createComposeRule()
 
@@ -178,6 +210,9 @@ class PortalSyncBarTest {
             )
         }
         rule.onNodeWithText("同步未完成").assertExists()
+        rule.onNodeWithText("数据加载超时").assertExists()
+        rule.onNodeWithText("学工汇总页加载超时，请重试").assertExists()
+        rule.onNodeWithText("3. 完成").assertDoesNotExist()
         rule.onNodeWithText("打开 EasyConnect（返回后自动重试）").assertExists().performClick()
         rule.runOnIdle {
             assertEquals(1, easyConnectClicks)

@@ -652,6 +652,21 @@ class RepositoryInstrumentedTest {
     }
 
     @Test
+    fun appearanceGesturesCommitOnlyTheEditedField() = runBlocking {
+        val repo = ApplicationProvider.getApplicationContext<KeJianApplication>().repository
+        val original = repo.currentAppearanceSettings()
+        try {
+            val changeCard: (com.zeder11.kejian.data.AppearanceSettings) -> com.zeder11.kejian.data.AppearanceSettings =
+                { it.copy(cardAlpha = 0.71f) }
+            repo.updateAppearanceSettings { it.copy(backgroundDimAlpha = 0.67f) }
+            repo.updateAppearanceSettings(changeCard)
+            assertEquals(original.copy(cardAlpha = 0.71f, backgroundDimAlpha = 0.67f), repo.currentAppearanceSettings())
+        } finally {
+            repo.saveAppearanceSettings(original)
+        }
+    }
+
+    @Test
     fun backgroundImageStorage_importsAndReloadsRealImageUri() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<KeJianApplication>()
         val sourceFile = File(app.cacheDir, "test_bg_source.jpg")
@@ -667,6 +682,15 @@ class RepositoryInstrumentedTest {
             val result = BackgroundImageStorage.importBackgroundImage(app, Uri.fromFile(sourceFile))
             assertTrue("Expected import success but got: ${result.exceptionOrNull()}", result.isSuccess)
             val savedPath = result.getOrThrow()
+            var rejectedPath = ""
+            val rejected = BackgroundImageStorage.importBackgroundImage(app, Uri.fromFile(sourceFile)) { replacement ->
+                rejectedPath = replacement
+                error("合成设置提交失败")
+            }
+            assertTrue(rejected.isFailure)
+            assertTrue(rejectedPath.isNotBlank())
+            assertFalse(File(rejectedPath).exists())
+            assertTrue(File(savedPath).exists())
             val reloaded = BackgroundImageStorage.loadBackgroundBitmap(savedPath)
             assertNotNull(reloaded)
             assertTrue(maxOf(reloaded!!.width, reloaded.height) <= 1600)

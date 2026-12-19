@@ -44,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -71,11 +72,48 @@ fun CampusConfigDialog(
     var threshold by remember { mutableStateOf(CampusLogic.formatDecimal(profile.lowElectricityKwh)) }
     var alertEnabled by remember { mutableStateOf(profile.lowElectricityAlertEnabled) }
     var alipayUrl by remember { mutableStateOf(profile.alipayTopUpUrl) }
-    var error by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
+    val editor = rememberEditorActions(onDismiss) {
+        listOf(studentId.trim(), dorm.trim(), price.trim(), threshold.trim(), alertEnabled, alipayUrl.trim())
+    }
+    val parsedPrice = price.trim().toDoubleOrNull()
+    val parsedThreshold = threshold.trim().toDoubleOrNull()
+    val warning = when {
+        parsedPrice == null || !parsedPrice.isFinite() || parsedPrice <= 0.0 || parsedPrice > 10.0 ->
+            "电费单价需大于 0 且不超过 10 元/度"
+        parsedThreshold == null || parsedThreshold !in 0.0..500.0 -> "预警阈值请填 0 到 500 度"
+        else -> null
+    }
+    val changingOwner = studentId.trim() != profile.studentId.trim()
+    var confirmAccount by remember { mutableStateOf(false) }
+    fun submit() {
+        editor.submit(warning == null) {
+            onSave(profile.copy(
+                studentId = studentId.trim(),
+                dormRoomLabel = dorm.trim(),
+                pricePerKwh = requireNotNull(parsedPrice),
+                lowElectricityKwh = requireNotNull(parsedThreshold),
+                lowElectricityAlertEnabled = alertEnabled,
+                campusCardPortalUrl = profile.campusCardPortalUrl.ifBlank { com.zeder11.kejian.data.SitPortalUrls.ECARD_BILLS },
+                alipayTopUpUrl = alipayUrl.trim()
+            )).onSuccess { onDismiss() }
+        }
+    }
+    if (confirmAccount) {
+        AlertDialog(
+            onDismissRequest = { confirmAccount = false },
+            title = { Text("确认变更校园卡学号？") },
+            text = { Text("清空或切换到不同学号会清除原账号的本地余额、流水和余电记录，并需要重新登录。") },
+            confirmButton = {
+                TextButton(onClick = { confirmAccount = false; submit() }) {
+                    Text("确认变更", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmAccount = false }) { Text("取消") } }
+        )
+    }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = editor::requestDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -84,54 +122,28 @@ fun CampusConfigDialog(
                     Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "关闭") }
+                    IconButton(onClick = editor::requestDismiss, enabled = !editor.saving) { Icon(Icons.Filled.Close, contentDescription = "关闭") }
                     Text("校园卡与电费配置", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        scope.launch {
-                            val parsedPrice = price.trim().toDoubleOrNull()
-                            val parsedThreshold = threshold.trim().toDoubleOrNull()
-                            if (parsedPrice == null || parsedThreshold == null) {
-                                error = "电费单价与预警度数请填数字"
-                                return@launch
-                            }
-                            val res = onSave(
-                                profile.copy(
-                                    studentId = studentId.trim(),
-                                    cardNumber = profile.cardNumber,
-                                    dormRoomLabel = dorm.trim(),
-                                    pricePerKwh = parsedPrice,
-                                    lowElectricityKwh = parsedThreshold,
-                                    lowElectricityAlertEnabled = alertEnabled,
-                                    campusCardPortalUrl = profile.campusCardPortalUrl.ifBlank { com.zeder11.kejian.data.SitPortalUrls.ECARD_BILLS },
-                                    alipayTopUpUrl = alipayUrl.trim()
-                                )
-                            )
-                            res.onSuccess { onDismiss() }.onFailure { error = it.message }
-                        }
-                    }) { Text("保存设置") }
+                    TextButton(enabled = !editor.saving, onClick = {
+                        if (changingOwner && warning == null) confirmAccount = true else submit()
+                    }) { Text(if (editor.saving) "保存中…" else "保存设置") }
                 }
-                if (error != null) {
-                    Text(
-                        error.orEmpty(),
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp)
-                    )
-                }
+                EditorErrorBanner(editor.failure ?: warning?.takeIf { editor.attempted })
                 LazyColumn(
                     Modifier.weight(1f).navigationBarsPadding(),
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item {
-                        val accountWillReset = profile.studentId.isNotBlank() && studentId.trim() != profile.studentId.trim()
+                        val accountWillReset = changingOwner
                         OutlinedTextField(
                             value = studentId,
                             onValueChange = { studentId = it },
                             label = { Text("学号（用于一键复制充值）") },
                             supportingText = if (accountWillReset) {
-                                { Text("修改或清空学号将清空已同步的校园卡余额、流水与余电，并需要重新登录") }
+                                { Text("切换账号或清空原学号将清除原账号的余额、流水与余电") }
                             } else null,
-                            singleLine = true,
+                            enabled = !editor.saving, singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -142,28 +154,28 @@ fun CampusConfigDialog(
                                 onValueChange = { dorm = it },
                                 label = { Text("宿舍房间号") },
                                 placeholder = { Text("例如：103402（10+楼号+寝室）或 3号楼402") },
-                                singleLine = true,
+                                enabled = !editor.saving, singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
-                            FengxianDormRoomHelper(onGenerated = { dorm = it })
+                            FengxianDormRoomHelper(onGenerated = { if (!editor.saving) dorm = it })
                         }
                     }
                     item {
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedTextField(
                                 value = price,
-                                onValueChange = { price = it },
+                                onValueChange = { price = normalizeEditorNumber(it) },
                                 label = { Text("电费单价（元/度）") },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                singleLine = true,
+                                enabled = !editor.saving, singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                             OutlinedTextField(
                                 value = threshold,
-                                onValueChange = { threshold = it },
+                                onValueChange = { threshold = normalizeEditorNumber(it) },
                                 label = { Text("低额提醒阈值（度）") },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                singleLine = true,
+                                enabled = !editor.saving, singleLine = true,
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -174,7 +186,7 @@ fun CampusConfigDialog(
                                 Text("启用低电费本地预警通知", style = MaterialTheme.typography.titleMedium)
                                 Text("记录或同步电费低于阈值时推送提醒", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Switch(checked = alertEnabled, onCheckedChange = { alertEnabled = it })
+                            Switch(enabled = !editor.saving, checked = alertEnabled, onCheckedChange = { alertEnabled = it })
                         }
                     }
                     item {
@@ -183,14 +195,14 @@ fun CampusConfigDialog(
                             onValueChange = { alipayUrl = it },
                             label = { Text("自定义支付宝充值链接（选填）") },
                             placeholder = { Text("留空默认跳转支付宝一卡通") },
-                            singleLine = true,
+                            enabled = !editor.saving, singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
                     if (onManagePayCredentials != null) {
                         item {
                             OutlinedButton(
-                                onClick = onManagePayCredentials,
+                                onClick = { editor.requestExit(onManagePayCredentials) },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text("管理付款码凭据")
@@ -200,7 +212,7 @@ fun CampusConfigDialog(
                     if (onOpenWebPayCode != null) {
                         item {
                             OutlinedButton(
-                                onClick = onOpenWebPayCode,
+                                onClick = { editor.requestExit(onOpenWebPayCode) },
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text("用网页版付款码")
@@ -220,34 +232,58 @@ fun GradeEditorDialog(
     gpaScale: GpaScale,
     onDismiss: () -> Unit,
     onSave: suspend (GradeInput) -> Result<Unit>,
-    onDelete: () -> Unit
+    onDelete: suspend () -> Result<Unit>
 ) {
-    var name by remember { mutableStateOf(grade?.name.orEmpty()) }
-    var creditText by remember { mutableStateOf(grade?.let { CampusLogic.formatDecimal(it.credit) }.orEmpty()) }
-    var scoreText by remember { mutableStateOf(grade?.scoreText.orEmpty()) }
-    var customPointText by remember {
-        mutableStateOf(
-            if (grade != null && (gpaScale == GpaScale.CUSTOM_STORED || grade.source == "jwxt")) {
-                CampusLogic.formatDecimal(grade.gradePoint)
-            } else ""
-        )
-    }
-    var semester by remember { mutableStateOf(grade?.semester.orEmpty()) }
-    var nature by remember { mutableStateOf(grade?.courseNature.orEmpty()) }
-    var examType by remember { mutableStateOf(grade?.examType ?: "正常考试") }
-    var includedInGpa by remember { mutableStateOf(grade?.includedInGpa ?: true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var saving by remember { mutableStateOf(false) }
+    val draft = remember(grade?.id) { GradeDraft(grade, gpaScale) }
+    GradeEditorDialog(draft, gpaScale, onDismiss, onSave, onDelete)
+}
+
+internal class GradeDraft(val grade: GradeEntity?, gpaScale: GpaScale) : EditorDraft {
+    var name by mutableStateOf(grade?.name.orEmpty())
+    var creditText by mutableStateOf(grade?.let { CampusLogic.formatDecimal(it.credit) }.orEmpty())
+    var scoreText by mutableStateOf(grade?.scoreText.orEmpty())
+    var customPointText by mutableStateOf(
+        if (grade != null && (gpaScale == GpaScale.CUSTOM_STORED || grade.source == "jwxt")) {
+            CampusLogic.formatDecimal(grade.gradePoint)
+        } else ""
+    )
+    var semester by mutableStateOf(grade?.semester.orEmpty())
+    var nature by mutableStateOf(grade?.courseNature.orEmpty())
+    var examType by mutableStateOf(grade?.examType ?: "正常考试")
+    var includedInGpa by mutableStateOf(grade?.includedInGpa ?: true)
+    override fun currentInput() = GradeInput(
+        id = grade?.id,
+        name = name,
+        creditText = creditText,
+        scoreText = scoreText,
+        customPointText = customPointText,
+        semester = semester,
+        courseNature = nature,
+        examType = examType,
+        includedInGpa = includedInGpa
+    )
+    override val progress = EditorProgress(currentInput())
+}
+
+@Composable
+internal fun GradeEditorDialog(
+    draft: GradeDraft,
+    gpaScale: GpaScale,
+    onDismiss: () -> Unit,
+    onSave: suspend (GradeInput) -> Result<Unit>,
+    onDelete: suspend () -> Result<Unit>
+) = with(draft) {
     var confirmDelete by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
+    val editor = rememberEditorActions(onDismiss, progress, ::currentInput)
+    val fieldError = if (editor.attempted) currentInput().editorError() else null
 
     val previewScoreNum = CampusLogic.parseScoreNumeric(scoreText)
-    val previewGp = customPointText.toDoubleOrNull() ?: CampusLogic.computeGradePoint(
+    val previewGp = CampusLogic.computeGradePoint(
         scoreText, previewScoreNum, if (gpaScale == GpaScale.CUSTOM_STORED) GpaScale.SIT_4_0 else gpaScale
     )
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = editor::requestDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false)
     ) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -256,43 +292,18 @@ fun GradeEditorDialog(
                     Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, contentDescription = "关闭") }
+                    IconButton(enabled = !editor.saving, onClick = editor::requestDismiss) { Icon(Icons.Filled.Close, contentDescription = "关闭") }
                     Text(if (grade == null) "添加成绩" else "编辑成绩", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                     TextButton(
-                        enabled = !saving,
+                        enabled = !editor.saving,
                         onClick = {
-                            scope.launch {
-                                saving = true
-                                error = null
-                                val res = onSave(
-                                    GradeInput(
-                                        id = grade?.id,
-                                        name = name,
-                                        creditText = creditText,
-                                        scoreText = scoreText,
-                                        customPointText = customPointText,
-                                        semester = semester,
-                                        courseNature = nature,
-                                        examType = examType,
-                                        includedInGpa = includedInGpa
-                                    )
-                                )
-                                error = res.exceptionOrNull()?.message
-                                saving = false
-                            }
+                            val input = currentInput()
+                            editor.submit(input.editorError() == null) { onSave(input) }
                         }
-                    ) { Text(if (saving) "保存中…" else "保存成绩") }
+                    ) { Text(if (editor.saving) "保存中…" else "保存成绩") }
                 }
 
-                if (error != null) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)
-                    ) {
-                        Text(error.orEmpty(), color = MaterialTheme.colorScheme.onErrorContainer, modifier = Modifier.padding(12.dp))
-                    }
-                }
+                EditorErrorBanner(editor.failure ?: fieldError?.message)
 
                 LazyColumn(
                     Modifier.weight(1f).navigationBarsPadding(),
@@ -301,8 +312,11 @@ fun GradeEditorDialog(
                 ) {
                     item {
                         OutlinedTextField(
+                            enabled = !editor.saving,
                             value = name,
-                            onValueChange = { name = it; error = null },
+                            isError = fieldError?.field == EditorField.NAME,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            onValueChange = { name = it },
                             label = { Text("课程名称 *") },
                             placeholder = { Text("例如：高等数学") },
                             singleLine = true,
@@ -310,38 +324,51 @@ fun GradeEditorDialog(
                         )
                     }
                     item {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(
-                                value = creditText,
-                                onValueChange = { creditText = it; error = null },
-                                label = { Text("学分 *") },
-                                placeholder = { Text("3.0") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                            OutlinedTextField(
-                                value = scoreText,
-                                onValueChange = { scoreText = it; error = null },
-                                label = { Text("成绩 *") },
-                                placeholder = { Text("88 或 良") },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                        EditorFieldPair(
+                            first = { modifier ->
+                                OutlinedTextField(
+                                    value = creditText,
+                                    enabled = !editor.saving,
+                                    isError = fieldError?.field == EditorField.CREDITS,
+                                    onValueChange = { creditText = normalizeEditorNumber(it) },
+                                    label = { Text("学分 *") },
+                                    placeholder = { Text("3.0") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
+                                    singleLine = true,
+                                    modifier = modifier
+                                )
+                            },
+                            second = { modifier ->
+                                OutlinedTextField(
+                                    value = scoreText,
+                                    enabled = !editor.saving,
+                                    isError = fieldError?.field == EditorField.SCORE,
+                                    onValueChange = { scoreText = normalizeEditorNumber(it) },
+                                    label = { Text("成绩 *") },
+                                    placeholder = { Text("88 或 良") },
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                    singleLine = true,
+                                    modifier = modifier
+                                )
+                            }
+                        )
                     }
                     item {
                         OutlinedTextField(
+                            enabled = !editor.saving,
                             value = customPointText,
-                            onValueChange = { customPointText = it; error = null },
-                            label = { Text("指定绩点（留空则自动算：${CampusLogic.formatDecimal(previewGp)}）") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            onValueChange = { customPointText = normalizeEditorNumber(it) },
+                            isError = fieldError?.field == EditorField.POINT,
+                            label = { Text("指定绩点（选填）") },
+                            supportingText = { Text("留空时自动计算为 ${CampusLogic.formatDecimal(previewGp)}") },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
                     item {
                         OutlinedTextField(
+                            enabled = !editor.saving,
                             value = semester,
                             onValueChange = { semester = it },
                             label = { Text("学年学期（选填）") },
@@ -356,6 +383,7 @@ fun GradeEditorDialog(
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf("必修", "选修", "公选", "实践").forEach { item ->
                                 FilterChip(
+                                    enabled = !editor.saving,
                                     selected = nature == item,
                                     onClick = { nature = if (nature == item) "" else item },
                                     label = { Text(item) }
@@ -369,12 +397,12 @@ fun GradeEditorDialog(
                                 Text("计入 GPA 计算", style = MaterialTheme.typography.titleMedium)
                                 Text("通过/合格制课程可关闭此项以免拉低平均绩点", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Switch(checked = includedInGpa, onCheckedChange = { includedInGpa = it })
+                            Switch(enabled = !editor.saving, checked = includedInGpa, onCheckedChange = { includedInGpa = it })
                         }
                     }
                     if (grade != null) {
                         item {
-                            TextButton(onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) {
+                            TextButton(enabled = !editor.saving, onClick = { confirmDelete = true }, modifier = Modifier.fillMaxWidth()) {
                                 Icon(Icons.Filled.DeleteOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                                 Spacer(Modifier.width(6.dp))
                                 Text("删除这条成绩", color = MaterialTheme.colorScheme.error)
@@ -391,8 +419,9 @@ fun GradeEditorDialog(
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text("删除“${grade?.name.orEmpty()}”成绩？") },
+            text = { Text("这条成绩将从本地记录中移除，操作不可撤销。") },
             confirmButton = {
-                TextButton(onClick = { confirmDelete = false; onDelete() }) {
+                TextButton(onClick = { confirmDelete = false; editor.submit(true, onDelete) }) {
                     Text("确认删除", color = MaterialTheme.colorScheme.error)
                 }
             },

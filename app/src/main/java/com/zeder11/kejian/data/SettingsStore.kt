@@ -12,9 +12,11 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.time.DayOfWeek
@@ -95,6 +97,23 @@ internal fun shouldAutoCheckUpdate(
 
 class SettingsStore(private val context: Context) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    // Only the display titles are cached. Undated rows never become calendar or reminder events.
+    private val titleList = ListSerializer(String.serializer())
+    internal val pendingExamTitles = context.settingsDataStore.data
+        .map { it[Keys.PENDING_EXAM_TITLES] }
+        .distinctUntilChanged()
+        .map { raw ->
+            if (raw == null) emptyList()
+            else runCatching { json.decodeFromString(titleList, raw) }.getOrDefault(emptyList())
+        }
+
+    internal suspend fun savePendingExamTitles(titles: List<String>) {
+        context.settingsDataStore.edit { p ->
+            if (titles.isEmpty()) p.remove(Keys.PENDING_EXAM_TITLES)
+            else p[Keys.PENDING_EXAM_TITLES] = json.encodeToString(titleList, titles)
+        }
+    }
 
     val settings: Flow<SemesterSettings> = context.settingsDataStore.data.map { p ->
         val today = LocalDate.now()
@@ -301,8 +320,11 @@ class SettingsStore(private val context: Context) {
         }
     }
 
-    suspend fun markSeeded() {
-        context.settingsDataStore.edit { it[Keys.SEEDED] = true }
+    suspend fun markSeeded(clearPendingExams: Boolean = false) {
+        context.settingsDataStore.edit {
+            it[Keys.SEEDED] = true
+            if (clearPendingExams) it.remove(Keys.PENDING_EXAM_TITLES)
+        }
     }
 
     /** One-time safe upgrade from old 0.4.x generic bell schedule / Sept-07 Monday / retired myportal. */
@@ -352,6 +374,7 @@ class SettingsStore(private val context: Context) {
     }
 
     private object Keys {
+        val PENDING_EXAM_TITLES = stringPreferencesKey("pending_exam_titles")
         val FIRST_MONDAY: Preferences.Key<String> = stringPreferencesKey("first_week_monday")
         val TOTAL_WEEKS: Preferences.Key<Int> = intPreferencesKey("total_weeks")
         val PERIODS: Preferences.Key<String> = stringPreferencesKey("period_times")

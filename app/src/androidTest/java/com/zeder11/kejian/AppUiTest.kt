@@ -211,6 +211,8 @@ class AppUiTest {
         rule.onNodeWithText("调休 (1)").performClick()
         waitForText("整天放假与调休（1）")
         rule.onNodeWithContentDescription("删除 $holidayDate 调休").performClick()
+        waitForText("确认删除")
+        rule.onNodeWithText("确认删除").performClick()
         waitForText("整天放假与调休（0）")
         rule.onNodeWithContentDescription("关闭").performClick()
 
@@ -511,6 +513,9 @@ class AppUiTest {
 
             // Restore sample courses via Debug menu, then test Week PNG share preview dialog
             rule.onNodeWithText("我的").performClick()
+            // Returning to an existing tab retains its scroll position.
+            rule.waitForIdle()
+            scrollMainListTo("我的课间")
             waitForText("我的课间")
             expandMyCard("数据与备份")
             scrollMainListTo("恢复示例课程")
@@ -690,6 +695,10 @@ class AppUiTest {
         rule.onNodeWithText("实验报告1").performScrollTo().performClick()
         waitForText("记一条待办")
         rule.onNodeWithText("删除").performScrollTo().performClick()
+        waitForText("删除这条待办？")
+        waitForText("保留待办")
+        waitForText("实验报告1")
+        rule.onNodeWithText("确认删除").performClick()
         waitForTextGone("实验报告1")
         rule.onNodeWithText("关闭").performScrollTo().performClick()
 

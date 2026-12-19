@@ -5,11 +5,23 @@ package com.zeder11.kejian.sit
  * the authenticated SIT WebView portal. No credentials or background polling exist here.
  */
 object SitJsScripts {
-    internal fun withOriginCheckedMessage(script: String, requestId: String): String = """
+    internal fun withOriginCheckedMessage(
+        script: String, requestId: String, marker: String = java.util.UUID.randomUUID().toString()
+    ): String = """
         (function() {
             var endpoint = window.KeJianPortalSync;
             if (!endpoint) return;
+            // The public cancellation marker is independent of the private request id.
+            var syncMarker = '$marker';
+            window.__kejianSyncMarker = syncMarker;
+            function syncActive() { return window.__kejianSyncMarker === syncMarker; }
+            function fetch(url, options) {
+                if (!syncActive()) return Promise.reject(new Error('cancelled'));
+                return window.fetch(url, options);
+            }
             function send(kind, payload, isError) {
+                if (!syncActive()) return;
+                delete window.__kejianSyncMarker;
                 endpoint.postMessage(JSON.stringify({
                     requestId: '$requestId', kind: kind, payload: payload, isError: isError
                 }));
@@ -21,6 +33,30 @@ object SitJsScripts {
             ${script.replace("window.KeJianBridge", "syncReply")}
         })();
     """.trimIndent()
+
+    internal fun cancelPendingScript(marker: String) =
+        "if (window.__kejianSyncMarker === '$marker') delete window.__kejianSyncMarker;"
+
+    // Signal only the active same-origin iframe. A failed image, fetch or previous document must not
+    // turn an unrelated successful page into a network failure.
+    internal fun secondClassFrameFailure(marker: String, failedUrl: String, login: Boolean): String? {
+        if (!marker.matches(Regex("[a-zA-Z0-9-]+"))) return null
+        val known = com.zeder11.kejian.data.SitPortalUrls
+        val route = when (failedUrl) {
+            known.XG_SECOND_CLASS_SUMMARY -> known.XG_SECOND_CLASS_SUMMARY
+            known.XG_SECOND_CLASS_RECORDS -> known.XG_SECOND_CLASS_RECORDS
+            known.XG_APPLIED_ACTIVITIES -> known.XG_APPLIED_ACTIVITIES
+            else -> return null
+        }
+        val reason = if (login) "login" else "network"
+        return """
+            (function() {
+                if (window.location.origin !== 'https://xg.sit.edu.cn') return;
+                var frame = document.getElementById('kj-xg-$marker');
+                if (frame && frame.src === '$route') frame.dataset.kjFailure = '$reason';
+            })();
+        """.trimIndent()
+    }
 
     /**
      * Fetches Zhengfang timetable (`kbList` + `sjkList`) across `document` and same-origin iframes,
@@ -284,8 +320,25 @@ object SitJsScripts {
             }
             function toPositiveInt(val) {
                 if (val === null || val === undefined || val === '') return 0;
-                var n = parseInt(String(val), 10);
-                return isFinite(n) && n > 0 ? n : 0;
+                var n = Number(val);
+                return Number.isSafeInteger(n) && n > 0 ? n : 0;
+            }
+            var inconsistentTotals = false;
+            function rowTotal(obj, knownRows) {
+                // jqGrid can use total for pages. Never compare that alias with a known row count.
+                var result = toPositiveInt(obj.totalResult);
+                var count = toPositiveInt(obj.totalCount);
+                var pages = toPositiveInt(obj.totalPage) || totalPage;
+                if (result > 0) {
+                    if (count > result && count !== pages) {
+                        inconsistentTotals = true;
+                        return count;
+                    }
+                    return result;
+                }
+                if (count > 0) return count;
+                var fallback = toPositiveInt(obj.total);
+                return knownRows > 0 || fallback === pages ? 0 : fallback;
             }
             function canonicalKey(item) {
                 if (!item || typeof item !== 'object') return String(item);
@@ -353,9 +406,12 @@ object SitJsScripts {
             }
 
             var firstList = firstObj[listKey];
-            var totalResult = toPositiveInt(firstObj.totalResult) || toPositiveInt(firstObj.totalCount) || toPositiveInt(firstObj.total);
             var totalPage = toPositiveInt(firstObj.totalPage);
-            var lastCompletedPage = toPositiveInt(firstObj.currentPage) || 1;
+            var totalResult = rowTotal(firstObj, 0);
+            var firstPage = toPositiveInt(firstObj.currentPage);
+            if (firstPage > 1) return { kind: 'wrong_page' };
+            var lastCompletedPage = 1;
+            var received = firstList.length;
             var allItems = firstList.slice();
             var seenKeys = new Set();
             var firstKeys = [];
@@ -414,6 +470,7 @@ object SitJsScripts {
                     break;
                 }
 
+                received += nextList.length;
                 var pageKeys = [];
                 for (var pi = 0; pi < nextList.length; pi++) {
                     pageKeys.push(canonicalKey(nextList[pi]));
@@ -445,19 +502,22 @@ object SitJsScripts {
                 }
                 lastCompletedPage = page;
                 fetchedExtra = true;
-                var nextTotalResult = toPositiveInt(nextObj.totalResult) || toPositiveInt(nextObj.totalCount) || toPositiveInt(nextObj.total);
+                var nextTotalResult = rowTotal(nextObj, totalResult);
+                if (nextTotalResult > 0 && totalResult > 0 && nextTotalResult !== totalResult) inconsistentTotals = true;
                 if (nextTotalResult > totalResult) totalResult = nextTotalResult;
                 var nextTotalPage = toPositiveInt(nextObj.totalPage);
                 if (nextTotalPage > totalPage) totalPage = nextTotalPage;
             }
 
-            if ((totalPage > 0 && lastCompletedPage < totalPage) || (totalResult > 0 && allItems.length < totalResult)) {
+            if (inconsistentTotals || (totalPage > 0 && lastCompletedPage < totalPage) ||
+                    (totalResult > 0 && allItems.length !== totalResult)) {
                 partial = true;
             }
             if (!fetchedExtra && !partial) {
                 return { kind: 'ok', raw: firstText };
             }
             var merged = Object.assign({}, firstObj, {
+                kejianReceived: received,
                 currentPage: lastCompletedPage
             });
             merged[listKey] = allItems;
@@ -467,7 +527,6 @@ object SitJsScripts {
             if (totalResult > 0) {
                 if ('totalResult' in firstObj) merged.totalResult = totalResult;
                 if ('totalCount' in firstObj) merged.totalCount = totalResult;
-                if ('total' in firstObj) merged.total = totalResult;
             }
             if (totalPage > 0 && 'totalPage' in firstObj) {
                 merged.totalPage = totalPage;
@@ -492,7 +551,11 @@ object SitJsScripts {
      * Fetches Zhengfang schedule, exams, and grades in one same-origin session on `jwxt.sit.edu.cn`.
      * Each endpoint runs with an independent timeout so a single failure never blocks the other two.
      */
-    val fetchJwxtAllAsync: String = """
+    val fetchJwxtAllAsync: String = jwxtQuery(null)
+
+    internal fun jwxtQuery(only: JwxtSection?): String {
+        val onlyKey = only?.key.orEmpty()
+        return """
         (function() {
             function collectDocs() {
                 var docs = [document];
@@ -593,7 +656,8 @@ $jwxtPagedQueryHelper
                     if (!xqm) xqm = (m >= 8 || m === 1) ? '3' : '12';
                 }
 
-                var scheduleTask = withTimeout((function() {
+                var only = '$onlyKey';
+                var scheduleTask = only && only !== 'schedule' ? undefined : withTimeout((function() {
                     var kbUrl = meta.base + '/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=' + meta.gnmkdm;
                     var baseBody = 'xnm=' + encodeURIComponent(xnm) + '&xqm=' + encodeURIComponent(xqm);
                     return postForm(kbUrl, baseBody + '&kzlx=ck').then(function(res) {
@@ -621,7 +685,7 @@ $jwxtPagedQueryHelper
                     });
                 })(), 12000, '课表');
 
-                var examsTask = withTimeout(
+                var examsTask = only && only !== 'exams' ? undefined : withTimeout(
                     fetchPagedJwxt(
                         meta.base + '/kwgl/kscx_cxXsksxxIndex.html?doType=query&gnmkdm=N358105',
                         100,
@@ -632,6 +696,9 @@ $jwxtPagedQueryHelper
                     ).then(function(outcome) {
                         if (outcome.kind === 'timeout') {
                             return { ok: false, error: '考试加载超时' };
+                        }
+                        if (outcome.kind === 'wrong_page') {
+                            return { ok: false, error: '考试首页页码不符，未写入，请重试' };
                         }
                         if (outcome.kind === 'auth') {
                             return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
@@ -646,7 +713,7 @@ $jwxtPagedQueryHelper
                     '考试'
                 );
 
-                var gradesTask = withTimeout(
+                var gradesTask = only && only !== 'grades' ? undefined : withTimeout(
                     fetchPagedJwxt(
                         meta.base + '/cjcx/cjcx_cxDgXscj.html?doType=query&gnmkdm=N305005',
                         300,
@@ -657,6 +724,9 @@ $jwxtPagedQueryHelper
                     ).then(function(outcome) {
                         if (outcome.kind === 'timeout') {
                             return { ok: false, error: '成绩加载超时' };
+                        }
+                        if (outcome.kind === 'wrong_page') {
+                            return { ok: false, error: '成绩首页页码不符，未写入，请重试' };
                         }
                         if (outcome.kind === 'auth') {
                             return { ok: false, error: 'JWXT_AUTH_EXPIRED:正方教务无访问权限或登录已失效' };
@@ -687,6 +757,7 @@ $jwxtPagedQueryHelper
             }
         })();
     """.trimIndent()
+    }
 
     private fun tableOrApiScript(kind: String, apiPath: String, showCount: Int): String = """
         (function() {
@@ -736,7 +807,7 @@ $jwxtPagedQueryHelper
                         }
                         if (nonEmpty) items.push(obj);
                     }
-                    if (items.length > 0) return JSON.stringify({ items: items });
+                    if (items.length > 0) return JSON.stringify({ items: items, kejianPartial: true, kejianDom: true });
                 }
                 return null;
             }
@@ -788,6 +859,10 @@ $jwxtPagedQueryHelper
                     isJwxtAuthDenied
                 ).then(function(outcome) {
                     var res = outcome.res || {};
+                    if (outcome.kind === 'wrong_page') {
+                        window.KeJianBridge.onError('$kind', '首页页码不符，未写入，请重试');
+                        return;
+                    }
                     if (outcome.kind === 'timeout') {
                         window.KeJianBridge.onError('$kind', '正方教务加载超时，请确认校园网或 EasyConnect 后重试');
                         return;
@@ -1054,6 +1129,8 @@ $jwxtPagedQueryHelper
                         boundRoomName: bound ? bound.roomName : '',
                         boundRoomParams: (bound && bound.params) ? bound.params : null,
                         authToken: hasAccountOk ? rawToken : '',
+                        // A transport failure can only reuse the exact local session, never establish one.
+                        fallbackToken: !res[0] && authExpiredCount === 0 && !hasAuthDeniedDom() ? rawToken : '',
                         sections: {
                             currentBills: res[1].status,
                             previousBills: res[2].status,
@@ -1063,7 +1140,7 @@ $jwxtPagedQueryHelper
                     }));
                 }).catch(function(err) {
                     if (dom.domBalanceText || dom.domElecDegree) {
-                        window.KeJianBridge.onResult('$bridgeKind', JSON.stringify({ account: null, billsCurrent: null, billsPrev: null, elecRoom: null, boundRoomName: bound ? bound.roomName : '', boundRoomParams: (bound && bound.params) ? bound.params : null, authToken: rawToken, dom: dom }));
+                        window.KeJianBridge.onResult('$bridgeKind', JSON.stringify({ account: null, billsCurrent: null, billsPrev: null, elecRoom: null, boundRoomName: bound ? bound.roomName : '', boundRoomParams: (bound && bound.params) ? bound.params : null, authToken: '', fallbackToken: authExpiredCount === 0 && !hasAuthDeniedDom() ? rawToken : '', dom: dom }));
                     } else {
                         if (String(err).indexOf('AUTH_EXPIRED') >= 0) {
                             window.KeJianBridge.onError('$bridgeKind', 'ECARD_AUTH_EXPIRED:电子校园卡无访问权限或登录已过期，请从融合门户点击「业务系统 → 校园卡业务」进入');
@@ -1513,6 +1590,26 @@ $secondClassStudentIdExtractor
         })();
     """.trimIndent()
 
+    private val secondClassActivityCompleteness = """
+        function activityListHint(line) {
+            if (/^(?:暂无数据|暂无记录|暂无活动|暂无报名记录)${'$'}/.test(line)) return 'empty';
+            if (/^(?:正在|数据|列表)?加载中[.。…]*${'$'}/.test(line)) return 'loading';
+            if (/^(?:没有更多|已全部加载|下一页|点击加载更多|加载更多|活动信息)${'$'}/.test(line)) return 'control';
+            var match = line.match(/^(?:共|总计|合计)\s*[:：]?\s*(\d+)\s*条(?:记录|数据)?(?:${'$'}|[\s，,])/);
+            return match ? Number(match[1]) : null;
+        }
+        function activityListIncomplete(lines, count) {
+            var confirmedEmpty = false;
+            for (var i = 0; i < lines.length; i++) {
+                var hint = activityListHint(lines[i]);
+                if (hint === 'loading' || (typeof hint === 'number' && hint !== count)) return true;
+                if (hint === 'empty' || hint === 0) confirmedEmpty = true;
+            }
+            // The list header is rendered before the data. Never let a bare header authorize replacement.
+            return count === 0 ? !confirmedEmpty : confirmedEmpty;
+        }
+    """.trimIndent().prependIndent("            ")
+
     /**
      * Extracts applied campus activities (and open "查看" detail popup with exact time/location/review status)
      * from `https://xg.sit.edu.cn/apply-manage/group/xshd`.
@@ -1520,6 +1617,7 @@ $secondClassStudentIdExtractor
     val fetchAppliedActivitiesAsync: String = """
         (function() {
 $secondClassStudentIdExtractor
+$secondClassActivityCompleteness
             if (window.location.origin !== 'https://xg.sit.edu.cn') {
                 window.KeJianBridge.onError('campus_activities', '请先打开学工系统「报名结果查询」页后再同步');
                 return;
@@ -1573,7 +1671,7 @@ $secondClassStudentIdExtractor
                         if (!current) current = {};
                         if (k === '活动名称' && i + 1 < rawLines.length) {
                             var cont = rawLines[i + 1];
-                            if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') {
+                            if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看' && activityListHint(cont) === null) {
                                 v = v + cont;
                             }
                         }
@@ -1597,10 +1695,16 @@ $secondClassStudentIdExtractor
                     if (!merged) items.unshift(detailObj);
                 }
 
-                var hasMore = bodyText.indexOf('加载更多') >= 0 || bodyText.indexOf('下一页') >= 0;
+                var listLines = detailIdx < 0 ? rawLines : rawLines.slice(0, detailIdx);
+                var hasMore = activityListIncomplete(listLines, items.length) ||
+                    bodyText.indexOf('加载更多') >= 0 || bodyText.indexOf('下一页') >= 0;
+                if (!items.length && hasMore) {
+                    window.KeJianBridge.onError('campus_activities', '报名列表尚未加载完整，请稍后重试');
+                    return;
+                }
                 window.KeJianBridge.onResult('campus_activities', JSON.stringify({
                     routePath: pathname,
-                    studentId: extractStudentId(detailIdx < 0 ? rawLines : rawLines.slice(0, detailIdx)),
+                    studentId: extractStudentId(listLines),
                     status: hasMore ? 'PARTIAL' : 'COMPLETE',
                     hasDetailPopup: detailObj != null,
                     items: items
@@ -1620,6 +1724,7 @@ $secondClassStudentIdExtractor
     val fetchSecondClassAllAsync: String = """
         (function() {
 $secondClassStudentIdExtractor
+$secondClassActivityCompleteness
             if (window.location.origin !== 'https://xg.sit.edu.cn') {
                 window.KeJianBridge.onError('second_class_all', '请先打开「学工系统」并完成登录后再点同步');
                 return;
@@ -1629,6 +1734,7 @@ $secondClassStudentIdExtractor
             var ACTIVITIES_URL = 'https://xg.sit.edu.cn/apply-manage/group/xshd?fwid=E1AAF038A14D1B3AE0534B1D470A5CF2&redirect=%2F';
 
             function sleep(ms) {
+                if (!syncActive()) return Promise.reject(new Error('cancelled'));
                 return new Promise(function(resolve) { setTimeout(resolve, ms); });
             }
             function readLines(doc) {
@@ -1798,6 +1904,7 @@ $secondClassStudentIdExtractor
                 var MAX_PAGES = 15;
 
                 for (var page = 1; page < MAX_PAGES; page++) {
+                    if (loadFailure()) { timedOutOnNext = true; break; }
                     if (reportedTotal != null && allItems.length >= reportedTotal) {
                         confirmedEnd = true;
                         break;
@@ -1828,6 +1935,7 @@ $secondClassStudentIdExtractor
                     var waitStart = Date.now();
                     while (Date.now() - waitStart < perPageLimit) {
                         await sleep(250);
+                        if (loadFailure()) break;
                         var cur = parseRecordsDoc(doc);
                         if (cur.studentId) {
                             if (studentId && cur.studentId !== studentId) {
@@ -1863,7 +1971,8 @@ $secondClassStudentIdExtractor
                         routePath: doc.location.pathname,
                         studentId: '',
                         status: 'FAILED',
-                        error: '分页期间检测到学号变化，已取消本次明细同步',
+                        accountMismatch: true,
+                        error: '分页期间检测到学号变化，已取消本次二课同步，请确认登录账号后重试',
                         items: []
                     };
                 }
@@ -1944,7 +2053,7 @@ $secondClassStudentIdExtractor
                         if (!current) current = {};
                         if (k === '活动名称' && i + 1 < r.lines.length) {
                             var cont = r.lines[i + 1];
-                            if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看') {
+                            if (cont.length <= 24 && cont.indexOf('：') < 0 && cont.indexOf(':') < 0 && cont !== '查看' && activityListHint(cont) === null) {
                                 v = v + cont;
                                 i++;
                             }
@@ -1959,7 +2068,7 @@ $secondClassStudentIdExtractor
                 return {
                     routePath: doc.location.pathname,
                     studentId: extractStudentId(headerLines),
-                    status: findEnabledNextControl(doc) ? 'PARTIAL' : 'COMPLETE',
+                    status: activityListIncomplete(headerLines, items.length) || findEnabledNextControl(doc) ? 'PARTIAL' : 'COMPLETE',
                     items: items
                 };
             }
@@ -2038,17 +2147,25 @@ $secondClassStudentIdExtractor
             }
 
             var frame = null;
+            function loadFailure() {
+                if (!syncActive()) return 'cancelled';
+                if (navigator.onLine === false) return 'network';
+                return frame && frame.dataset.kjFailure;
+            }
             function isDocumentOnRoute(doc, targetPath) {
                 if (!doc || !doc.location || doc.location.origin !== 'https://xg.sit.edu.cn') return false;
                 var path = (doc.location.pathname || '').replace(/\/+${'$'}/, '');
                 return path === targetPath || path.indexOf(targetPath + '/') === 0;
             }
             async function openInFrame(url, targetPath, readyCheck, timeoutMs) {
+                if (!syncActive()) throw new Error('cancelled');
                 if (isDocumentOnRoute(document, targetPath) && readyCheck(document)) {
                     return { doc: document, timedOut: false };
                 }
+                if (loadFailure()) return { doc: null, failed: true };
                 if (!frame) {
                     frame = document.createElement('iframe');
+                    frame.id = 'kj-xg-' + syncMarker;
                     frame.style.cssText = 'position:fixed;left:-9999px;top:0;width:420px;height:900px;opacity:0;pointer-events:none;border:0;';
                     document.body.appendChild(frame);
                 }
@@ -2057,6 +2174,7 @@ $secondClassStudentIdExtractor
                 var start = Date.now();
                 while (Date.now() - start < timeoutMs) {
                     await sleep(300);
+                    if (loadFailure()) return { doc: null, failed: true };
                     try {
                         var doc = frame.contentDocument;
                         if (doc !== prevDoc && isDocumentOnRoute(doc, targetPath) &&
@@ -2074,6 +2192,10 @@ $secondClassStudentIdExtractor
             (async function() {
                 try {
                     var globalDeadline = Date.now() + 42000;
+                    if (loadFailure()) {
+                        window.KeJianBridge.onError('second_class_all', 'XG_NETWORK_ERROR:学工系统网络连接中断');
+                        return;
+                    }
                     var summaryRes = await openInFrame(SUMMARY_URL, '/dektxf/xfqktj', function(d) {
                         var t = (d.body && d.body.innerText) || '';
                         return t.indexOf('第二课堂得分') >= 0 || t.indexOf('德育合计') >= 0 || t.indexOf('学分：') >= 0 || t.indexOf('学分:') >= 0;
@@ -2085,16 +2207,28 @@ $secondClassStudentIdExtractor
                         return t.indexOf('认定学分') >= 0 || t.indexOf('暂无数据') >= 0 || t.indexOf('没有更多') >= 0;
                     }, Math.min(9000, Math.max(2000, globalDeadline - Date.now() - 12000)));
                     var records = recordsRes.doc ? await collectAllRecords(recordsRes.doc, globalDeadline - 10000) : { timedOut: true, status: 'FAILED', items: [] };
+                    if (records.accountMismatch) {
+                        window.KeJianBridge.onError('second_class_all', records.error);
+                        return;
+                    }
 
                     var actRes = await openInFrame(ACTIVITIES_URL, '/apply-manage/group/xshd', function(d) {
-                        var t = (d.body && d.body.innerText) || '';
-                        return t.indexOf('活动名称') >= 0 || t.indexOf('暂无数据') >= 0 || t.indexOf('没有更多') >= 0;
+                        var list = parseActivitiesListDoc(d);
+                        return list.items.length > 0 || list.status === 'COMPLETE';
                     }, Math.min(9000, Math.max(2000, globalDeadline - Date.now() - 2000)));
                     var activities = actRes.doc ? parseActivitiesListDoc(actRes.doc) : { timedOut: true, status: 'FAILED', items: [] };
                     if (actRes.doc && activities && activities.items.length > 0 && Date.now() < globalDeadline - 1500) {
                         activities = await enrichActivitiesWithDetails(actRes.doc, activities, globalDeadline - 1000);
                     }
 
+                    // Keep earlier confirmed sections even if the remaining frames lose connectivity.
+                    if (loadFailure() && !summaryRes.doc && !recordsRes.doc && !actRes.doc) {
+                        var reason = loadFailure() === 'login'
+                            ? 'XG_AUTH_EXPIRED:学工系统登录已失效或无访问权限，请重新登录'
+                            : 'XG_NETWORK_ERROR:无法连接学工系统';
+                        window.KeJianBridge.onError('second_class_all', reason);
+                        return;
+                    }
                     var sid = (summary && summary.studentId) || (records && records.studentId) ||
                         (activities && activities.studentId) || extractStudentId(readLines(document).lines) || '';
                     window.KeJianBridge.onResult('second_class_all', JSON.stringify({

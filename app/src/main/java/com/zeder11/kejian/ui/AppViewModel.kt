@@ -2,7 +2,6 @@ package com.zeder11.kejian.ui
 
 import android.app.Application
 import android.net.Uri
-import android.util.Log
 import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -14,6 +13,7 @@ import com.zeder11.kejian.data.AppearanceSettings
 import com.zeder11.kejian.data.ArchivedSemesterEntity
 import com.zeder11.kejian.data.ArchivedSemesterPayload
 import com.zeder11.kejian.data.BackgroundImageStorage
+import com.zeder11.kejian.data.BackupAppliedWithWarning
 import com.zeder11.kejian.data.BackupArchiveRestoreMode
 import com.zeder11.kejian.data.BackupImportPreview
 import com.zeder11.kejian.data.BackupSecondClassRestoreMode
@@ -37,7 +37,7 @@ import com.zeder11.kejian.data.GpaScale
 import com.zeder11.kejian.data.GradeEntity
 import com.zeder11.kejian.data.PeriodTime
 import com.zeder11.kejian.data.ReminderSettings
-import com.zeder11.kejian.data.SampleData
+import com.zeder11.kejian.logic.DayOverrideChange
 import com.zeder11.kejian.data.ScheduleRepository
 import com.zeder11.kejian.data.SecondClassCategory
 import com.zeder11.kejian.data.SecondClassConfig
@@ -70,6 +70,11 @@ import com.zeder11.kejian.sit.SitEcardDirectClient
 import com.zeder11.kejian.sit.SitPortalParser
 import com.zeder11.kejian.widget.KeJianWidgetProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -77,6 +82,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -86,8 +92,6 @@ import java.io.IOException
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
-import java.time.LocalTime
-import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.UUID
 
@@ -221,7 +225,9 @@ data class UiState(
     val selectedTab: Int = 0,
     val selectedWeek: Int = 1,
     val currentWeek: Int = 1,
-    val weekJumpToken: Long = 0L
+    val followCurrentWeek: Boolean = false,
+    val weekJumpToken: Long = 0L,
+    val pendingExamTitles: List<String> = emptyList()
 )
 
 sealed interface EcardManualSyncResult {
@@ -248,13 +254,24 @@ data class EcardSyncSummary(
             add(billStatus("本月", sections.currentBills))
             add(billStatus("上月", sections.previousBills))
             if (outcome.addedRecords > 0) add("新增 ${outcome.addedRecords} 条")
-            add(when (sections.electricity) {
-                EcardFetchStatus.COMPLETE -> "余电 ${CampusLogic.formatDecimal(outcome.syncedElectricityKwh ?: 0.0)} 度"
+            add(if (outcome.electricityWriteRejected) "宿舍绑定已变更，余电未更新" else when (sections.electricity) {
+                EcardFetchStatus.COMPLETE -> outcome.syncedElectricityKwh?.let { "余电 ${CampusLogic.formatDecimal(it)} 度" }
+                    ?: "余电未更新"
                 EcardFetchStatus.SKIPPED -> "余电未查询"
                 else -> "余电查询失败"
             })
         }.joinToString(" · ")
     }
+}
+
+internal sealed interface BackupRestoreState {
+    class Writing(
+        val preview: BackupImportPreview,
+        val archiveMode: BackupArchiveRestoreMode,
+        val secondClassMode: BackupSecondClassRestoreMode
+    ) : BackupRestoreState
+
+    class Finished(val message: String) : BackupRestoreState
 }
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
@@ -321,7 +338,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             secondClassRecords = scRecords,
             campusActivities = scActivities
         )
-    }
+    }.flowOn(Dispatchers.Default)
 
     private val settingsReminderFlow = combine(
         snapshotFlow,
@@ -345,21 +362,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             null
         }
         val nextExamReminder = ScheduleLogic.nextExamReminderEvent(now, snap.exams, reminder)
-        SettingsReminderSnapshot(
+        snap to SettingsReminderSnapshot(
             settings = settings,
             reminderSettings = reminder,
             nextReminder = nextReminder,
             nextExamReminder = nextExamReminder
         )
-    }
+    }.flowOn(Dispatchers.Default)
 
+    // Use the exact schedule snapshot that produced the reminder preview, with one Room subscription.
     val state = combine(
-        snapshotFlow,
         campusFlow,
         settingsReminderFlow,
         navigation,
-        initializedFlow
-    ) { snap, campus, sr, nav, initialized ->
+        initializedFlow,
+        settingsStore.pendingExamTitles
+    ) { campus, (snap, sr), nav, initialized, pendingExamTitles ->
         val monday = runCatching { LocalDate.parse(sr.settings.firstWeekMonday) }
             .getOrElse { LocalDate.now().with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)) }
         val today = LocalDate.now()
@@ -372,6 +390,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             dayOverrides = snap.dayOverrides,
             sessionExceptions = snap.sessionExceptions,
             exams = snap.exams,
+            pendingExamTitles = pendingExamTitles,
             courseTodos = snap.courseTodos,
             archivedSemesters = campus.archivedSemesters,
             grades = campus.grades,
@@ -389,6 +408,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             selectedTab = nav.tab,
             selectedWeek = if (nav.selectedWeek == 0) visibleCurrent else nav.selectedWeek.coerceIn(1, sr.settings.totalWeeks),
             currentWeek = rawWeek,
+            followCurrentWeek = nav.selectedWeek == 0,
             weekJumpToken = nav.weekJumpToken
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UiState())
@@ -396,7 +416,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     init {
         viewModelScope.launch {
             try {
-                repository.ensureSampleData()
+                withContext(Dispatchers.IO) { repository.ensureSampleData() }
             } finally {
                 initializedFlow.value = true
             }
@@ -475,7 +495,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun selectWeek(week: Int) { navigation.value = navigation.value.copy(selectedWeek = week) }
+    fun selectWeek(week: Int) {
+        val nav = navigation.value
+        navigation.value = nav.copy(selectedWeek = week, weekJumpToken = nav.weekJumpToken + 1L)
+    }
+
+    fun recordSettledWeek(week: Int, jumpToken: Long) {
+        val nav = navigation.value
+        if (nav.weekJumpToken == jumpToken) {
+            navigation.value = nav.copy(selectedWeek = week)
+        }
+    }
     fun openCurrentWeekTab() {
         navigation.value = NavigationState(
             tab = 1,
@@ -588,153 +618,86 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    suspend fun saveAppearanceSettings(value: AppearanceSettings) {
-        val prev = repository.currentAppearanceSettings()
-        repository.saveAppearanceSettings(value)
-        if (prev.widgetBackgroundAlpha != value.widgetBackgroundAlpha ||
-            prev.widgetUseDynamicColor != value.widgetUseDynamicColor ||
-            prev.showWeekTeacher != value.showWeekTeacher ||
-            prev.showNonCurrentWeekCourses != value.showNonCurrentWeekCourses
-        ) {
-            KeJianWidgetProvider.updateAll(app)
-        }
-    }
-
-    suspend fun importCustomBackground(uri: Uri): Result<Unit> = runCatching {
-        val savedPath = BackgroundImageStorage.importBackgroundImage(app, uri).getOrThrow()
-        val current = repository.appearanceSettings.first()
-        repository.saveAppearanceSettings(
-            current.copy(
-                customBackgroundEnabled = true,
-                backgroundImagePath = savedPath
-            )
-        )
-    }
-
-    suspend fun clearCustomBackground() {
-        BackgroundImageStorage.clearBackgroundImages(app)
-        val current = repository.appearanceSettings.first()
-        repository.saveAppearanceSettings(
-            current.copy(
-                customBackgroundEnabled = false,
-                backgroundImagePath = ""
-            )
-        )
-    }
-
-    fun deleteCourse(id: String) { viewModelScope.launch { repository.deleteCourse(id) } }
-    fun clearAll() { viewModelScope.launch { repository.clearAll() } }
-    fun restoreSample() { viewModelScope.launch { repository.restoreSample() } }
-
-    suspend fun saveDayOverride(input: DayOverrideInput): Result<Int> = withContext(Dispatchers.Default) {
+    internal suspend fun updateAppearance(
+        change: (AppearanceSettings) -> AppearanceSettings
+    ): Result<Unit> = viewModelScope.async {
         runCatching {
-            val currentSettings = repository.settings.first()
-            val startDate = runCatching { LocalDate.parse(input.startDateText.trim()) }
-                .getOrElse { error("日期请写成 2026-10-01") }
-            val trimmedNote = input.note.trim()
-
-            if (input.type == DayOverrideType.SKIP) {
-                val endDate = if (input.editingOriginalDate == null && input.endDateText.isNotBlank()) {
-                    runCatching { LocalDate.parse(input.endDateText.trim()) }
-                        .getOrElse { error("结束日期请写成 2026-10-03") }
-                } else {
-                    startDate
-                }
-                require(!endDate.isBefore(startDate)) { "结束日期不能早于开始日期" }
-                val days = ChronoUnit.DAYS.between(startDate, endDate).toInt() + 1
-                require(days <= 31) { "单次连续放假最多支持 31 天，请分段添加" }
-                val items = (0 until days).map { offset ->
-                    DayOverrideEntity(
-                        date = startDate.plusDays(offset.toLong()).toString(),
-                        type = DayOverrideType.SKIP,
-                        note = trimmedNote
-                    )
-                }
-                val newDateSet = items.map { it.date }.toSet()
-                val oldDate = input.editingOriginalDate
-                if (oldDate != null && oldDate !in newDateSet) {
-                    repository.deleteDayOverride(oldDate)
-                }
-                repository.saveDayOverrides(items)
-                days
-            } else {
-                require(input.targetWeek in 1..currentSettings.totalWeeks) {
-                    "目标周次请在 1 到 ${currentSettings.totalWeeks} 之间"
-                }
-                require(input.targetWeekday in 1..7) { "目标星期不正确" }
-                val cleanTargetDate = if (input.targetDateText.isNotBlank()) {
-                    runCatching { LocalDate.parse(input.targetDateText.trim()).toString() }
-                        .getOrElse { error("被补课日期请写成 2026-10-01") }
-                } else {
-                    ""
-                }
-                val oldDate = input.editingOriginalDate
-                val item = DayOverrideEntity(
-                    date = startDate.toString(),
-                    type = DayOverrideType.MAKEUP,
-                    targetWeek = input.targetWeek,
-                    targetWeekday = input.targetWeekday,
-                    targetDate = cleanTargetDate,
-                    note = trimmedNote
-                )
-                if (oldDate != null && oldDate != item.date) {
-                    repository.deleteDayOverride(oldDate)
-                }
-                repository.saveDayOverride(item)
-                1
+            val (prev, value) = repository.updateAppearanceSettings(change)
+            if (prev.widgetBackgroundAlpha != value.widgetBackgroundAlpha ||
+                prev.widgetUseDynamicColor != value.widgetUseDynamicColor ||
+                prev.showWeekTeacher != value.showWeekTeacher ||
+                prev.showNonCurrentWeekCourses != value.showNonCurrentWeekCourses
+            ) {
+                KeJianWidgetProvider.updateAll(app)
             }
         }
-    }
+    }.await()
 
-    suspend fun importSit2026FallOverrides(): Int {
-        val rules = SampleData.sit2026FallOverrides()
-        repository.saveDayOverrides(rules)
-        return rules.size
-    }
+    private val backgroundWrite = Mutex()
 
-    fun deleteDayOverride(date: String) {
-        viewModelScope.launch { repository.deleteDayOverride(date) }
-    }
-
-    fun cancelSingleSession(date: LocalDate, sessionId: String) {
-        viewModelScope.launch {
-            val dateStr = date.toString()
-            val existing = state.value.sessionExceptions.firstOrNull { it.date == dateStr && it.sessionId == sessionId }
-            repository.saveSessionException(
-                SessionExceptionEntity(
-                    date = dateStr,
-                    sessionId = sessionId,
-                    cancelled = true,
-                    overrideLocation = existing?.overrideLocation.orEmpty()
-                )
-            )
+    suspend fun importCustomBackground(uri: Uri): Result<Unit> = viewModelScope.async(Dispatchers.IO) {
+        backgroundWrite.withLock {
+            BackgroundImageStorage.importBackgroundImage(app, uri) { savedPath ->
+                repository.updateAppearanceSettings {
+                    it.copy(customBackgroundEnabled = true, backgroundImagePath = savedPath)
+                }
+            }.map { Unit }
         }
-    }
+    }.await()
 
-    fun saveSessionLocationOverride(date: LocalDate, sessionId: String, location: String) {
-        viewModelScope.launch {
-            val dateStr = date.toString()
-            val trimmed = location.trim()
-            val existing = state.value.sessionExceptions.firstOrNull { it.date == dateStr && it.sessionId == sessionId }
-            val stillCancelled = existing?.cancelled ?: false
-            if (trimmed.isBlank() && !stillCancelled) {
-                repository.deleteSessionException(dateStr, sessionId)
-            } else {
-                repository.saveSessionException(
-                    SessionExceptionEntity(
-                        date = dateStr,
-                        sessionId = sessionId,
-                        cancelled = stillCancelled,
-                        overrideLocation = trimmed
-                    )
-                )
+    suspend fun clearCustomBackground(): Result<Unit> = viewModelScope.async(Dispatchers.IO) {
+        runCatching {
+            backgroundWrite.withLock {
+                repository.updateAppearanceSettings {
+                    it.copy(customBackgroundEnabled = false, backgroundImagePath = "")
+                }
+                BackgroundImageStorage.clearBackgroundImages(app)
             }
         }
+    }.await()
+
+    suspend fun deleteCourse(id: String) = repository.deleteCourse(id)
+    internal class ScheduleReset(val sample: Boolean, val result: Result<Unit>? = null)
+    private val resetState = MutableStateFlow<ScheduleReset?>(null)
+    internal val scheduleReset = resetState.asStateFlow()
+
+    internal fun startScheduleReset(sample: Boolean) {
+        if (!resetState.compareAndSet(null, ScheduleReset(sample))) return
+        viewModelScope.launch {
+            val result = try {
+                if (sample) repository.restoreSample() else repository.clearAll()
+                Result.success(Unit)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            resetState.value = ScheduleReset(sample, result)
+        }
     }
 
-    fun deleteSessionException(date: String, sessionId: String) {
-        viewModelScope.launch { repository.deleteSessionException(date, sessionId) }
+    internal fun acknowledgeReset(done: ScheduleReset) {
+        if (done.result != null) resetState.compareAndSet(done, null)
     }
+
+    internal suspend fun commitDayOverrides(change: DayOverrideChange): Result<Unit> =
+        runCatching { repository.commitDayOverrides(change) }
+
+    suspend fun cancelSingleSession(date: LocalDate, sessionId: String): Result<Unit> =
+        runCatching {
+            repository.updateSessionException(date.toString(), sessionId) { it.copy(cancelled = true) }
+        }
+
+    suspend fun saveSessionLocationOverride(
+        date: LocalDate, sessionId: String, expected: String, location: String
+    ): Result<Unit> = runCatching {
+        repository.changeSessionLocation(date.toString(), sessionId, expected, location)
+    }
+
+    internal suspend fun restoreSessionException(expected: SessionExceptionEntity): Result<Unit> =
+        runCatching {
+            repository.restoreSessionException(expected)
+        }
 
     suspend fun saveExam(input: ExamInput): Result<Unit> = withContext(Dispatchers.Default) {
         runCatching {
@@ -742,9 +705,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             require(title.isNotBlank()) { "请填写考试名称" }
             val date = runCatching { LocalDate.parse(input.dateText.trim()) }
                 .getOrElse { error("日期请写成 2026-12-20") }
-            val start = runCatching { LocalTime.parse(input.startTimeText.trim()) }
+            val start = runCatching { examMinute(input.startTimeText) }
                 .getOrElse { error("开始时间请写成 09:00") }
-            val end = runCatching { LocalTime.parse(input.endTimeText.trim()) }
+            val end = runCatching { examMinute(input.endTimeText) }
                 .getOrElse { error("结束时间请写成 11:00") }
             require(end.isAfter(start)) { "结束时间必须晚于开始时间" }
             val exam = ExamEntity(
@@ -752,8 +715,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 title = title,
                 courseId = input.courseId,
                 date = date.toString(),
-                startTime = start.toString().take(5),
-                endTime = end.toString().take(5),
+                startTime = start.toString(),
+                endTime = end.toString(),
                 location = input.location.trim(),
                 note = input.note.trim(),
                 colorIndex = input.colorIndex
@@ -762,9 +725,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteExam(id: String) {
-        viewModelScope.launch { repository.deleteExam(id) }
-    }
+    suspend fun deleteExam(id: String) = repository.deleteExam(id)
 
     suspend fun saveCourseTodo(
         courseId: String,
@@ -799,23 +760,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteCourseTodo(id: String) {
-        viewModelScope.launch { repository.deleteCourseTodo(id) }
+    suspend fun deleteCourseTodo(id: String): Result<Unit> = runCatching {
+        repository.deleteCourseTodo(id)
     }
 
     suspend fun saveSemester(firstMonday: String, totalWeeks: Int): Result<Unit> = runCatching {
         val date = runCatching { LocalDate.parse(firstMonday) }.getOrElse { error("日期请写成 2026-09-07") }
         require(date.dayOfWeek == DayOfWeek.MONDAY) { "这里要填第一周的周一，不是第一天上课的日期" }
         require(totalWeeks in 1..60) { "总周数请在 1 到 60 之间" }
-        val usedMax = repository.sessions.first().maxOfOrNull { s -> s.weeks.maxOrNull() ?: 0 } ?: 0
-        require(totalWeeks >= usedMax) { "现有课程用到了第 $usedMax 周，总周数不能更小" }
-        val overrideMax = repository.dayOverrides.first()
-            .filter { it.type == DayOverrideType.MAKEUP }
-            .maxOfOrNull { it.targetWeek } ?: 0
-        require(totalWeeks >= overrideMax) { "有调休记录用到了第 $overrideMax 周，总周数不能更小" }
-        val currentSettings = repository.settings.first()
-        repository.saveSettings(currentSettings.copy(firstWeekMonday = date.toString(), totalWeeks = totalWeeks))
-        selectWeek(ScheduleLogic.teachingWeek(LocalDate.now(), date).coerceIn(1, totalWeeks))
+        repository.updateSemesterSettings { it.copy(firstWeekMonday = date.toString(), totalWeeks = totalWeeks) }
+        selectWeek(0)
     }
 
     suspend fun savePeriods(periods: List<PeriodTime>): Result<Unit> = runCatching {
@@ -823,10 +777,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             p.copy(period = i + 1, start = p.start.trim(), end = p.end.trim())
         }
         ScheduleLogic.validatePeriodTimes(normalized)
-        val usedMax = repository.sessions.first().maxOfOrNull { it.endPeriod } ?: 0
-        require(normalized.size >= usedMax) { "现有课程用到了第 $usedMax 节，不能直接删掉" }
-        val currentSettings = repository.settings.first()
-        repository.saveSettings(currentSettings.copy(periods = normalized))
+        repository.updateSemesterSettings { it.copy(periods = normalized) }
     }
 
     suspend fun exportBackup(uri: Uri): Result<Unit> = runCatching {
@@ -835,11 +786,30 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun previewBackupImport(uri: Uri): Result<BackupImportPreview> = repository.previewBackupImport(uri)
 
-    suspend fun restoreBackup(
+    private val restoreState = MutableStateFlow<BackupRestoreState?>(null)
+    internal val backupRestore = restoreState.asStateFlow()
+
+    internal fun startBackupRestore(
         preview: BackupImportPreview,
         archiveMode: BackupArchiveRestoreMode,
-        secondClassMode: BackupSecondClassRestoreMode = repository.defaultSecondClassRestoreMode(preview.backup)
-    ): Result<Unit> = repository.restoreBackup(preview.backup, archiveMode, secondClassMode)
+        secondClassMode: BackupSecondClassRestoreMode
+    ) {
+        val writing = BackupRestoreState.Writing(preview, archiveMode, secondClassMode)
+        if (!restoreState.compareAndSet(null, writing)) return
+        viewModelScope.launch {
+            val result = repository.restoreBackup(preview.backup, archiveMode, secondClassMode)
+            val message = when (val error = result.exceptionOrNull()) {
+                null -> "备份已恢复"
+                is BackupAppliedWithWarning -> error.message ?: "数据已写入，请核对设置和提醒"
+                else -> "没有导入，请检查备份文件和可用空间"
+            }
+            restoreState.value = BackupRestoreState.Finished(message)
+        }
+    }
+
+    internal fun acknowledgeRestore(done: BackupRestoreState.Finished) {
+        restoreState.compareAndSet(done, null)
+    }
 
     suspend fun readSecondClassSyncEpoch(): Long = repository.readSecondClassSyncEpoch()
 
@@ -848,7 +818,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             ScheduleRepository.SecondClassSyncRejectReason.STALE_EPOCH ->
                 "同步请求已过期（账号或备份已变更），请重新同步"
             ScheduleRepository.SecondClassSyncRejectReason.UNIDENTIFIED_ACCOUNT ->
-                "当前页面未识别到学号，为避免混入已绑定账号数据，未写入"
+                "未能确认学号，已保留本地数据。请登录学工并一键同步第二课堂。"
+            ScheduleRepository.SecondClassSyncRejectReason.UNBOUND_LOCAL_DATA ->
+                "本机有未确认学号的旧二课数据，已保留。请登录学工，完整同步汇总、明细和活动后再确认。"
+            ScheduleRepository.SecondClassSyncRejectReason.INCOMPLETE_ACCOUNT_SWITCH ->
+                "新账号的数据尚未加载完成，已保留原账号数据。请重新同步第二课堂。"
             ScheduleRepository.SecondClassSyncRejectReason.CONFLICTING_ACCOUNT_IN_BATCH ->
                 "同步结果包含不一致的学号，已取消写入"
         }
@@ -857,9 +831,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         rawJson: String,
         expectedSyncEpoch: Long?
     ): Result<String> {
-        val snapshot = SitPortalParser.parseSecondClassSummaryJson(rawJson)
-            .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
+        val snapshot = withContext(Dispatchers.Default) { SitPortalParser.parseSecondClassSummaryJson(rawJson) }
+            .getOrElse { return Result.failure(it) }
         val batch = repository.applySecondClassSummarySync(snapshot, epoch)
         batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
         if (!batch.summaryApplied) {
@@ -874,9 +848,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         rawJson: String,
         expectedSyncEpoch: Long?
     ): Result<String> {
-        val parsed = SitPortalParser.parseSecondClassRecordsJson(rawJson)
-            .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
+        val parsed = withContext(Dispatchers.Default) { SitPortalParser.parseSecondClassRecordsJson(rawJson) }
+            .getOrElse { return Result.failure(it) }
         val batch = repository.mergeSecondClassRecordsSync(parsed, epoch)
         batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
         val outcome = batch.recordsOutcome
@@ -890,34 +864,51 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         rawJson: String,
         expectedSyncEpoch: Long?
     ): Result<String> {
-        val parsed = SitPortalParser.parseAppliedActivitiesJson(rawJson)
-            .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
+        val parsed = withContext(Dispatchers.Default) { SitPortalParser.parseAppliedActivitiesJson(rawJson) }
+            .getOrElse { return Result.failure(it) }
         val batch = repository.mergeAppliedActivitiesSync(parsed, epoch)
         batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
         val outcome = batch.activitiesOutcome
             ?: return Result.failure(IllegalStateException("未能同步已报名活动，请重新同步"))
+        val partial = outcome.status == com.zeder11.kejian.sit.SecondClassSyncStatus.PARTIAL
         val details = buildList {
             if (outcome.addedCount > 0) add("新增 ${outcome.addedCount} 项")
             if (outcome.updatedCount > 0) add("更新 ${outcome.updatedCount} 项")
             if (outcome.detailEnrichedCount > 0) add("自动补齐时间 ${outcome.detailEnrichedCount} 项")
             if (outcome.rescheduledCount > 0) add("改期 ${outcome.rescheduledCount} 项")
             if (outcome.cancelledCount > 0) add("取消 ${outcome.cancelledCount} 项")
-        }.ifEmpty { listOf("已是最新") }.joinToString(" · ")
+        }.ifEmpty { listOf(if (partial) "本页无变化" else "已是最新") }.joinToString(" · ")
         val tip = if (outcome.detailEnrichedCount == 0 && parsed.detailMatchedCount == 0) {
             "（点开某条活动的「查看」再同步可自动补齐举办时间与地点）"
         } else ""
-        return Result.success("已报名活动同步完成：$details$tip")
+        return Result.success(
+            if (partial) "已报名活动部分同步 · $details。请加载余下活动后再同步。"
+            else "已报名活动同步完成：$details$tip"
+        )
     }
 
     suspend fun syncAllSecondClassDetailed(
         rawJson: String,
-        expectedSyncEpoch: Long?
+        expectedSyncEpoch: Long?,
+        confirmUnbound: suspend (Int, Int) -> Boolean = { _, _ -> false }
     ): Result<GuidedSecondClassResult> {
-        val parsed = SitPortalParser.parseSecondClassAllJson(rawJson)
-            .getOrElse { return Result.failure(it) }
         val epoch = expectedSyncEpoch ?: repository.readSecondClassSyncEpoch()
-        val batch = repository.applySecondClassAllSync(parsed, epoch)
+        val parsed = withContext(Dispatchers.Default) { SitPortalParser.parseSecondClassAllJson(rawJson) }
+            .getOrElse { return Result.failure(it) }
+        var challenge: ScheduleRepository.UnboundSecondClassConfirmation? = null
+        val initial = repository.applySecondClassAllSync(parsed, epoch, onConfirmationRequired = { challenge = it })
+        val batch = challenge?.let { token ->
+            try {
+                if (!confirmUnbound(token.recordCount, token.activityCount)) {
+                    return Result.failure(IllegalStateException("未替换旧二课数据，本次同步已取消。"))
+                }
+                currentCoroutineContext().ensureActive()
+                repository.applySecondClassAllSync(parsed, epoch, confirmation = token)
+            } finally {
+                token.cancel()
+            }
+        } ?: initial
         batch.rejected?.let { return Result.failure(IllegalStateException(secondClassRejectMessage(it))) }
         return Result.success(GuidedPortalSyncReducer.buildSecondClassGuidedResult(parsed, batch))
     }
@@ -947,6 +938,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val scaled = SecondClassLogic.parseCreditsScaled(creditsText)
             ?: return Result.failure(IllegalArgumentException("请填写有效的学分数值（例如 0.15）"))
         val existing = id?.let { targetId -> state.value.secondClassRecords.firstOrNull { it.id == targetId } }
+        if (id != null && existing == null) return Result.failure(IllegalStateException("记录已变更，请重新打开后编辑"))
         val entity = SecondClassRecordEntity(
             id = existing?.id ?: UUID.randomUUID().toString(),
             schoolRecordId = existing?.schoolRecordId,
@@ -957,8 +949,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             creditsScaled = scaled,
             status = status,
             source = existing?.source ?: "manual",
-            schoolYear = schoolYear.trim(),
-            semester = semester.trim(),
+            schoolYear = schoolYear.trim().ifBlank { existing?.schoolYear.orEmpty() },
+            semester = semester.trim().ifBlank { existing?.semester.orEmpty() },
             createdAt = existing?.createdAt?.ifBlank { LocalDateTime.now().withNano(0).toString() }
                 ?: LocalDateTime.now().withNano(0).toString(),
             note = note.trim()
@@ -967,9 +959,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return Result.success(Unit)
     }
 
-    fun deleteSecondClassRecord(id: String) {
-        viewModelScope.launch { repository.deleteSecondClassRecord(id) }
-    }
+    suspend fun deleteSecondClassRecord(id: String) = repository.deleteSecondClassRecord(id)
 
     suspend fun saveCampusActivity(
         id: String?,
@@ -1028,9 +1018,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return Result.success(Unit)
     }
 
-    fun deleteCampusActivity(id: String) {
-        viewModelScope.launch { repository.deleteCampusActivity(id) }
-    }
+    suspend fun deleteCampusActivity(id: String) = repository.deleteCampusActivity(id)
 
     suspend fun importBackup(uri: Uri): Result<Unit> = repository.importBackup(uri)
 
@@ -1105,16 +1093,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 newCourses = newCourses,
                 newSessions = newSessions
             )
-            selectWeek(ScheduleLogic.teachingWeek(LocalDate.now(), monday).coerceIn(1, cleanSettings.totalWeeks))
+            selectWeek(0)
         }
     }
 
-    suspend fun saveReminderSettings(settings: ReminderSettings) {
-        repository.saveReminderSettings(settings)
+    internal suspend fun updateReminderSettings(change: (ReminderSettings) -> ReminderSettings): Result<Unit> =
+        viewModelScope.async {
+            try {
+                repository.updateReminderSettings(change)
+                Result.success(Unit)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Result.failure(IllegalStateException("提醒设置未能保存，请重试"))
+            }
+        }.await()
+
+    internal fun refreshReminderPreview() {
+        reminderRefreshTick.value += 1L
     }
 
     fun refreshReminders() {
-        reminderRefreshTick.value += 1L
+        refreshReminderPreview()
         viewModelScope.launch { ReminderScheduler.sync(app) }
     }
 
@@ -1159,7 +1159,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             require(scoreText.isNotBlank()) { "请填写成绩，例如 88 或 良" }
             val scoreNumeric = CampusLogic.parseScoreNumeric(scoreText)
             val customPoint = input.customPointText.trim().toDoubleOrNull()
-            if (input.customPointText.isNotBlank() && (customPoint == null || customPoint < 0.0 || customPoint > 6.0)) {
+            if (input.customPointText.isNotBlank() && (customPoint == null || !customPoint.isFinite() || customPoint < 0.0 || customPoint > 6.0)) {
                 error("绩点请填 0 到 6 之间的数字")
             }
             val currentScale = repository.campusProfile.first().gpaScale
@@ -1186,25 +1186,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun deleteGrade(id: String) {
-        viewModelScope.launch { repository.deleteGrade(id) }
-    }
+    suspend fun deleteGrade(id: String) = repository.deleteGrade(id)
 
     fun setGradeIncludedInGpa(grade: GradeEntity, included: Boolean) {
-        viewModelScope.launch { repository.saveGrade(grade.copy(includedInGpa = included)) }
+        viewModelScope.launch { repository.setGradeIncludedInGpa(grade.id, included) }
     }
 
     fun setGpaScale(scale: GpaScale) {
-        viewModelScope.launch {
-            val current = repository.campusProfile.first()
-            repository.saveCampusProfile(current.copy(gpaScale = scale))
-        }
+        viewModelScope.launch { repository.saveGpaScale(scale) }
     }
 
-    suspend fun saveCampusSettings(profile: CampusProfile): Result<Unit> = runCatching {
+    suspend fun saveCampusSettings(profile: CampusProfile, original: CampusProfile): Result<Unit> = runCatching {
         require(profile.pricePerKwh > 0.0 && profile.pricePerKwh <= 10.0) { "电费单价请填 0.01 到 10 元/度" }
         require(profile.lowElectricityKwh >= 0.0 && profile.lowElectricityKwh <= 500.0) { "预警阈值请在 0 到 500 度之间" }
-        repository.saveCampusProfile(profile)
+        repository.saveCampusProfile(profile, original)
     }
 
     fun deleteCardRecord(id: String) {
@@ -1244,6 +1239,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     expectedSessionEpoch = expectedSessionEpoch,
                     sessionAuthToken = parsed.authToken,
                     sessionBoundRoomJson = parsed.boundRoomParamsJson,
+                    visibleRoomMatches = parsed.visibleRoomMatches,
                     expectedRoomEpoch = expectedRoomEpoch,
                     expectedBoundRoomJson = expectedBoundRoomJson,
                     clearAutoSyncPause = clearAutoSyncPause
@@ -1261,11 +1257,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 ecardSyncNoticeFlow.value = if (outcome.accountSwitched && outcome.syncedElectricityKwh == null) {
-                    EcardSyncNotice("已切换至学号 ${parsed.studentId.orEmpty()}，已隔离旧账单并重置宿舍绑定，请重新确认宿舍。", needsLogin = false)
+                    EcardSyncNotice("已切换至学号 ${parsed.studentId.orEmpty()}，已隔离旧账单并重置宿舍绑定，请打开「宿舍充电费」核对宿舍。", needsLogin = false)
+                } else if (outcome.electricityWriteRejected) {
+                    EcardSyncNotice("未确认宿舍归属，余电未更新。请在「宿舍充电费」核对绑定，或在设置填写相同房间号后再同步。")
                 } else {
                     null
                 }
-                EcardSyncSummary(outcome, parsed.sections)
+                EcardSyncSummary(outcome, outcome.appliedSections(parsed.sections))
             }
         }
 
@@ -1453,7 +1451,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val sessionEpochAtFetch = observedSession?.sessionEpoch
             val result = when (val finalFetched = fetched) {
                 is EcardDirectFetchResult.Success -> {
-                    finalFetched.diagnostics.forEach { Log.i("EcardSync", it.toString()) }
                     syncEcardFromPortalJson(
                         rawJson = finalFetched.aggregatedJson,
                         expectedAccessToken = activeToken,
@@ -1475,7 +1472,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is EcardDirectFetchResult.Failed -> {
                     val diagnostic = finalFetched.diagnostic
-                    Log.i("EcardSync", diagnostic.toString())
                     when (diagnostic.errorCategory) {
                         EcardErrorCategory.AUTH_EXPIRED -> {
                             if (repository.clearEcardAccessToken(activeToken, sessionEpochAtFetch)) {
@@ -1548,12 +1544,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-    suspend fun importPortalExams(imported: List<ExamEntity>): Result<CampusLogic.PortalExamMergeResult> =
+    suspend fun importPortalExams(
+        imported: List<ExamEntity>,
+        pendingExamSnapshot: List<String>? = null
+    ): Result<CampusLogic.PortalExamMergeResult> =
         withContext(Dispatchers.Default) {
-            runCatching { repository.importPortalExams(imported) }
+            runCatching { repository.importPortalExams(imported, pendingExamSnapshot) }
         }
 
-    suspend fun importPortalGrades(imported: List<GradeEntity>): Result<Int> =
+    suspend fun importPortalGrades(imported: List<GradeEntity>): Result<CampusLogic.PortalGradeMergeResult> =
         withContext(Dispatchers.Default) {
             runCatching { repository.importPortalGrades(imported) }
         }

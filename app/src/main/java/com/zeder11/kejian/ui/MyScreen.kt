@@ -57,10 +57,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.LaunchedEffect
+import com.zeder11.kejian.logic.CampusLogic
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.key
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -78,11 +83,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import com.zeder11.kejian.BuildConfig
 import com.zeder11.kejian.data.AppUpdateChecker
 import com.zeder11.kejian.data.BackgroundImageStorage
+import com.zeder11.kejian.data.AppearanceSettings
 import com.zeder11.kejian.data.BackgroundScope
 import com.zeder11.kejian.data.CourseKind
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import com.zeder11.kejian.data.ArchivedSemesterEntity
 import com.zeder11.kejian.data.ArchivedSemesterPayload
 import com.zeder11.kejian.data.BackupImportPreview
@@ -91,12 +98,14 @@ import com.zeder11.kejian.data.CsvImportPreview
 import com.zeder11.kejian.data.DayOverrideType
 import com.zeder11.kejian.data.ExamEntity
 import com.zeder11.kejian.data.PeriodTime
+import com.zeder11.kejian.data.ReminderSettings
 import com.zeder11.kejian.data.SampleData
 import com.zeder11.kejian.data.fengxianPeriodTimes
 import com.zeder11.kejian.data.xuhuiPeriodTimes
 import com.zeder11.kejian.logic.ScheduleLogic
 import com.zeder11.kejian.reminder.ReminderScheduler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -111,7 +120,10 @@ fun MyScreen(
     onCourse: (CourseEntity?) -> Unit,
     onEditExam: (ExamEntity?) -> Unit,
     onManageOverrides: (LocalDate?) -> Unit,
-    message: (String) -> Unit
+    message: (String) -> Unit,
+    openExams: Boolean = false,
+    onExamsOpened: () -> Unit = {},
+    tabReselect: Int = 0
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -142,10 +154,21 @@ fun MyScreen(
     var viewingArchiveId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingArchiveIcsExportId by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingBackupPreview by remember { mutableStateOf<BackupImportPreview?>(null) }
-    val viewingArchive = remember(viewingArchiveId, state.archivedSemesters) {
-        val id = viewingArchiveId ?: return@remember null
-        val arch = state.archivedSemesters.firstOrNull { it.id == id } ?: return@remember null
-        viewModel.decodeArchivedPayload(arch.snapshotJson).getOrNull()?.let { payload -> arch to payload }
+    val selectedArchive = state.archivedSemesters.firstOrNull { it.id == viewingArchiveId }
+    val decoded by produceState<Result<ArchivedSemesterPayload>?>(null, selectedArchive) {
+        value = null
+        if (selectedArchive != null) {
+            value = withContext(Dispatchers.Default) { viewModel.decodeArchivedPayload(selectedArchive.snapshotJson) }
+        }
+    }
+    LaunchedEffect(decoded) {
+        if (decoded?.isFailure == true) {
+            viewingArchiveId = null
+            message("无法读取历史学期，请检查备份是否完整")
+        }
+    }
+    val viewingArchive = selectedArchive?.let { archive ->
+        decoded?.getOrNull()?.let { payload -> archive to payload }
     }
 
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
@@ -197,7 +220,18 @@ fun MyScreen(
     }
     val buildType = BuildConfig.BUILD_TYPE.replaceFirstChar { it.uppercaseChar() }
 
+    val listState = rememberTabListState(tabReselect)
+    var examsExpanded by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(openExams) {
+        if (openExams) {
+            examsExpanded = true
+            // Fixed cards preceding exams: header, semester, appearance, reminders, overrides.
+            listState.scrollToItem(5)
+            onExamsOpened()
+        }
+    }
     LazyColumn(
+        state = listState,
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
@@ -211,11 +245,7 @@ fun MyScreen(
                 state = state,
                 viewModel = viewModel,
                 onStartNewSemester = { startNewSemesterVisible = true },
-                onViewArchive = { archive ->
-                    viewModel.decodeArchivedPayload(archive.snapshotJson)
-                        .onSuccess { viewingArchiveId = archive.id }
-                        .onFailure { err -> message("无法读取历史学期：${err.message ?: "数据损坏"}") }
-                },
+                onViewArchive = { archive -> viewingArchiveId = archive.id },
                 message = message
             )
         }
@@ -226,7 +256,9 @@ fun MyScreen(
             }
         }
         item { ScheduleOverridesCard(state, onManageOverrides) }
-        item { ExamsCard(state, onEditExam) }
+        item(key = "exams") {
+            ExamsCard(state, onEditExam, examsExpanded) { examsExpanded = it }
+        }
         item {
             SettingsCard(title = "全部课程", subtitle = "${state.courses.size} 门课 · ${state.sessions.size} 个上课时间") {
                 state.courses.forEachIndexed { index, course ->
@@ -461,48 +493,70 @@ fun MyScreen(
         )
     }
 
-    pendingBackupPreview?.let { preview ->
+    val restore by viewModel.backupRestore.collectAsState()
+    val writing = restore as? BackupRestoreState.Writing
+    LaunchedEffect(restore) {
+        val done = restore as? BackupRestoreState.Finished ?: return@LaunchedEffect
+        pendingBackupPreview = null
+        message(done.message)
+        viewModel.acknowledgeRestore(done)
+    }
+    (writing?.preview ?: pendingBackupPreview)?.let { preview ->
         BackupImportPreviewDialog(
             preview = preview,
+            writing = writing,
             onDismiss = { pendingBackupPreview = null },
             onConfirm = { mode, secondClassMode ->
-                scope.launch {
-                    val result = viewModel.restoreBackup(preview, mode, secondClassMode)
-                    pendingBackupPreview = null
-                    message(if (result.isSuccess) "备份已恢复" else "没有导入：${result.exceptionOrNull()?.message}")
-                }
+                viewModel.startBackupRestore(preview, mode, secondClassMode)
             }
         )
     }
 
-    if (confirmClear) {
-        AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("清空全部课程？") },
-            text = { Text("所有课程和上课时间都会删除，学期、作息、考试与放假记录保留。此操作不能撤销，建议先导出备份。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.clearAll()
-                    confirmClear = false
-                    message("全部课程已清空")
-                }) { Text("确认清空", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } }
-        )
+    val reset by viewModel.scheduleReset.collectAsState()
+    LaunchedEffect(reset) {
+        val done = reset ?: return@LaunchedEffect
+        val result = done.result ?: return@LaunchedEffect
+        confirmClear = false
+        confirmSample = false
+        message(when {
+            result.isFailure -> "操作未完整执行，请核对当前课表和提醒后再试"
+            done.sample -> "已恢复示例课程"
+            else -> "全部课程已清空"
+        })
+        viewModel.acknowledgeReset(done)
     }
-    if (confirmSample) {
+    if (confirmClear || confirmSample || reset != null) {
+        val sample = reset?.sample ?: confirmSample
+        val busy = reset != null
+        val dismiss = { if (!busy) { confirmClear = false; confirmSample = false } }
         AlertDialog(
-            onDismissRequest = { confirmSample = false },
-            title = { Text("恢复示例课程？") },
-            text = { Text("现有课程会被示例课程替换，学期和作息也会恢复为示例设置。建议先导出备份。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.restoreSample()
-                    confirmSample = false
-                    message("已恢复示例课程")
-                }) { Text("替换为示例") }
+            onDismissRequest = dismiss,
+            title = { Text(if (sample) "恢复示例课程？" else "清空全部课程？") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(if (sample) "示例课程将替换现有课表，学期和作息也会恢复为示例设置。"
+                        else "将删除本学期全部课程、课程待办和单次调整。考试会保留并解除课程关联。学期、作息和整天调休不变。")
+                    Text("此操作无法撤销，建议先导出备份。")
+                }
             },
-            dismissButton = { TextButton(onClick = { confirmSample = false }) { Text("取消") } }
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = { viewModel.startScheduleReset(sample) }
+                ) {
+                    Text(
+                        when {
+                            busy -> "正在处理…"
+                            sample -> "替换为示例"
+                            else -> "确认清空"
+                        },
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !busy, onClick = dismiss) { Text("取消") }
+            }
         )
     }
 }
@@ -544,19 +598,28 @@ private fun ScheduleOverridesCard(state: UiState, onManageOverrides: (LocalDate?
 }
 
 @Composable
-private fun ExamsCard(state: UiState, onEditExam: (ExamEntity?) -> Unit) {
-    val now = LocalDateTime.now()
+private fun ExamsCard(
+    state: UiState,
+    onEditExam: (ExamEntity?) -> Unit,
+    expanded: Boolean,
+    onExpanded: (Boolean) -> Unit
+) {
+    val now = rememberScheduleTime()
     val (upcoming, finished) = remember(state.exams, now) { ScheduleLogic.partitionExams(state.exams, now) }
-    var showFinished by remember { mutableStateOf(false) }
-
-    val subtitle = if (finished.isEmpty()) {
-        "${upcoming.size} 场待考"
-    } else {
-        "${upcoming.size} 场待考 · ${finished.size} 场已考完"
+    var showFinished by rememberSaveable { mutableStateOf(false) }
+    val display = remember(state.exams, state.pendingExamTitles, now) {
+        CampusLogic.pendingExamDisplay(state.exams, state.pendingExamTitles, now)
     }
+    val pending = display.pendingTitles
+    val subtitle = examCountLabel(upcoming.size, pending.size, finished.size) +
+        if (display.reviewTitles.isNotEmpty()) " · 有待核对项" else ""
 
-    SettingsCard(title = "考试倒计时", subtitle = subtitle) {
-        if (upcoming.isEmpty() && finished.isEmpty()) {
+    SettingsCard(
+        title = "考试倒计时", subtitle = subtitle,
+        expandedOverride = expanded, onExpanded = onExpanded
+    ) {
+        PendingExamNotice(display.reviewTitles)
+        if (upcoming.isEmpty() && pending.isEmpty() && finished.isEmpty()) {
             Text(
                 "记录考试日期、时间与考场座位，会在今日页显示倒计时，并在考前发送本地通知。",
                 style = MaterialTheme.typography.bodyMedium,
@@ -596,6 +659,15 @@ private fun ExamsCard(state: UiState, onEditExam: (ExamEntity?) -> Unit) {
                         )
                     }
                 }
+            }
+
+            if (pending.isNotEmpty()) {
+                Text("待定 · 上次完整同步，公布时间后请重新同步", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            pending.forEachIndexed { index, title ->
+                if (upcoming.isNotEmpty() || index > 0) HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                PendingExamRow(title)
             }
 
             if (finished.isNotEmpty()) {
@@ -670,7 +742,14 @@ private fun ReminderCard(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val (hasNotificationPermission, hasExactAlarm, isBatteryUnrestricted) = permissions
-    var pendingAction by remember { mutableStateOf<PendingNotificationAction?>(null) }
+    var pendingAction by rememberSaveable { mutableStateOf<PendingNotificationAction?>(null) }
+    fun saveReminder(success: String? = null, change: (ReminderSettings) -> ReminderSettings) {
+        scope.launch {
+            viewModel.updateReminderSettings(change)
+                .onSuccess { if (success != null) message(success) }
+                .onFailure { message("提醒设置未能保存，请重试") }
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -680,18 +759,10 @@ private fun ReminderCard(
         val action = pendingAction
         pendingAction = null
         if (canNotify) {
-            scope.launch {
-                when (action) {
-                    PendingNotificationAction.ENABLE_CLASS -> {
-                        viewModel.saveReminderSettings(state.reminderSettings.copy(enabled = true))
-                        message("已开启课前提醒")
-                    }
-                    PendingNotificationAction.ENABLE_EXAM -> {
-                        viewModel.saveReminderSettings(state.reminderSettings.copy(examReminderEnabled = true))
-                        message("已开启考试提醒")
-                    }
-                    null -> viewModel.refreshReminders()
-                }
+            when (action) {
+                PendingNotificationAction.ENABLE_CLASS -> saveReminder("已开启课前提醒") { it.copy(enabled = true) }
+                PendingNotificationAction.ENABLE_EXAM -> saveReminder("已开启考试提醒") { it.copy(examReminderEnabled = true) }
+                null -> viewModel.refreshReminders()
             }
         } else {
             message("需要通知权限才能发送提醒")
@@ -710,16 +781,48 @@ private fun ReminderCard(
     val anyReminderEnabled = current.enabled ||
         (current.examReminderEnabled && state.exams.isNotEmpty()) ||
         current.ongoingClassNotification ||
-        current.weeklyOnlineReminderEnabled
-    val reminderSubtitle = buildString {
+        current.weeklyOnlineReminderEnabled ||
+        state.campusActivities.any { it.reminderEnabled || it.remindEvaluate }
+    val notificationsBlocked = !hasNotificationPermission && (anyReminderEnabled || current.examReminderEnabled)
+    val reminderSubtitle = if (notificationsBlocked) "通知未开，无法提醒" else buildString {
         append(if (current.enabled) "课前提前${current.minutesBefore}分钟" else "课前已关")
         append(" · ")
         append(if (current.examReminderEnabled) "考试已开" else "考试已关")
         if (current.activityReminderEnabled) append(" · 含社团")
-        if (current.alarmClockMode) append(" · 强提醒")
+        if (anyReminderEnabled && current.alarmClockMode && hasExactAlarm) append(" · 强提醒")
     }
 
     SettingsCard(title = "上课与考试提醒", subtitle = reminderSubtitle) {
+        val nextClassAt = state.nextReminder?.triggerAt
+        val nextExamAt = state.nextExamReminder?.triggerAt
+        if (hasNotificationPermission && (nextClassAt != null || nextExamAt != null)) {
+            val owner = LocalLifecycleOwner.current
+            LaunchedEffect(owner, viewModel, nextClassAt, nextExamAt) {
+                owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    // Only the preview expires. AlarmManager already holds the following reminders.
+                    while (true) {
+                        val remaining = ScheduleLogic.reminderPreviewDelayMillis(
+                            LocalDateTime.now(), nextClassAt, nextExamAt
+                        ) ?: return@repeatOnLifecycle
+                        if (remaining == 0L) break
+                        delay(remaining)
+                    }
+                    viewModel.refreshReminderPreview()
+                }
+            }
+        }
+
+        if (notificationsBlocked) {
+            TextButton(onClick = {
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                }
+                if (!ExternalAppHelper.openSettings(context, intent)) {
+                    message("无法打开设置，请在系统应用设置中允许通知")
+                }
+            }) { Text("去系统开启通知") }
+        }
+
         // 1. 上课提醒
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -741,16 +844,10 @@ private fun ReminderCard(
                 modifier = Modifier.semantics { contentDescription = "启用课前本地通知" },
                 onCheckedChange = { checked ->
                     if (!checked) {
-                        scope.launch {
-                            viewModel.saveReminderSettings(current.copy(enabled = false))
-                            message("已关闭课前提醒")
-                        }
+                        saveReminder("已关闭课前提醒") { it.copy(enabled = false) }
                     } else if (ReminderScheduler.canPostNotifications(context)) {
                         onNotificationPermissionChanged(true)
-                        scope.launch {
-                            viewModel.saveReminderSettings(current.copy(enabled = true))
-                            message("已开启课前提醒")
-                        }
+                        saveReminder("已开启课前提醒") { it.copy(enabled = true) }
                     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         requestNotificationPermission(PendingNotificationAction.ENABLE_CLASS)
                     } else {
@@ -768,7 +865,7 @@ private fun ReminderCard(
             listOf(5, 10, 15, 30).forEach { mins ->
                 FilterChip(
                     selected = current.minutesBefore == mins,
-                    onClick = { scope.launch { viewModel.saveReminderSettings(current.copy(minutesBefore = mins)) } },
+                    onClick = { saveReminder { it.copy(minutesBefore = mins) } },
                     label = { Text("$mins 分钟") }
                 )
             }
@@ -797,16 +894,10 @@ private fun ReminderCard(
                 modifier = Modifier.semantics { contentDescription = "启用考试提醒" },
                 onCheckedChange = { checked ->
                     if (!checked) {
-                        scope.launch {
-                            viewModel.saveReminderSettings(current.copy(examReminderEnabled = false))
-                            message("已关闭考试提醒")
-                        }
+                        saveReminder("已关闭考试提醒") { it.copy(examReminderEnabled = false) }
                     } else if (ReminderScheduler.canPostNotifications(context)) {
                         onNotificationPermissionChanged(true)
-                        scope.launch {
-                            viewModel.saveReminderSettings(current.copy(examReminderEnabled = true))
-                            message("已开启考试提醒")
-                        }
+                        saveReminder("已开启考试提醒") { it.copy(examReminderEnabled = true) }
                     } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         requestNotificationPermission(PendingNotificationAction.ENABLE_EXAM)
                     } else {
@@ -824,9 +915,7 @@ private fun ReminderCard(
                 FilterChip(
                     selected = current.examDayBeforeEnabled,
                     onClick = {
-                        scope.launch {
-                            viewModel.saveReminderSettings(current.copy(examDayBeforeEnabled = !current.examDayBeforeEnabled))
-                        }
+                        saveReminder { it.copy(examDayBeforeEnabled = !it.examDayBeforeEnabled) }
                     },
                     label = { Text("考前1天 19:00") }
                 )
@@ -834,9 +923,7 @@ private fun ReminderCard(
                     FilterChip(
                         selected = current.examMinutesBefore == mins,
                         onClick = {
-                            scope.launch {
-                                viewModel.saveReminderSettings(current.copy(examMinutesBefore = mins))
-                            }
+                            saveReminder { it.copy(examMinutesBefore = mins) }
                         },
                         label = { Text("考前 $mins 分钟") }
                     )
@@ -844,7 +931,7 @@ private fun ReminderCard(
             }
         }
 
-        var showMoreOptions by remember { mutableStateOf(false) }
+        var showMoreOptions by rememberSaveable { mutableStateOf(false) }
         HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
         Row(
             modifier = Modifier
@@ -885,10 +972,7 @@ private fun ReminderCard(
                         checked = current.ongoingClassNotification,
                         modifier = Modifier.semantics { contentDescription = "课堂实时进度与下节预告" },
                         onCheckedChange = { checked ->
-                            scope.launch {
-                                viewModel.saveReminderSettings(current.copy(ongoingClassNotification = checked))
-                                message(if (checked) "已开启课堂实时进度通知" else "已关闭课堂实时进度通知")
-                            }
+                            saveReminder(if (checked) "已开启课堂实时进度通知" else "已关闭课堂实时进度通知") { it.copy(ongoingClassNotification = checked) }
                         }
                     )
                 }
@@ -906,10 +990,7 @@ private fun ReminderCard(
                         checked = current.weeklyOnlineReminderEnabled,
                         modifier = Modifier.semantics { contentDescription = "线上通识课每周防忘提醒" },
                         onCheckedChange = { checked ->
-                            scope.launch {
-                                viewModel.saveReminderSettings(current.copy(weeklyOnlineReminderEnabled = checked))
-                                message(if (checked) "已开启线上课每周提醒" else "已关闭线上课每周提醒")
-                            }
+                            saveReminder(if (checked) "已开启线上课每周提醒" else "已关闭线上课每周提醒") { it.copy(weeklyOnlineReminderEnabled = checked) }
                         }
                     )
                 }
@@ -927,10 +1008,7 @@ private fun ReminderCard(
                         checked = current.activityReminderEnabled,
                         modifier = Modifier.semantics { contentDescription = "社团 / 活动课前提醒" },
                         onCheckedChange = { checked ->
-                            scope.launch {
-                                viewModel.saveReminderSettings(current.copy(activityReminderEnabled = checked))
-                                message(if (checked) "已开启社团活动提醒" else "已关闭社团活动提醒")
-                            }
+                            saveReminder(if (checked) "已开启社团活动提醒" else "已关闭社团活动提醒") { it.copy(activityReminderEnabled = checked) }
                         }
                     )
                 }
@@ -948,10 +1026,7 @@ private fun ReminderCard(
                         checked = current.alarmClockMode,
                         modifier = Modifier.semantics { contentDescription = "强提醒闹钟通道" },
                         onCheckedChange = { checked ->
-                            scope.launch {
-                                viewModel.saveReminderSettings(current.copy(alarmClockMode = checked))
-                                message(if (checked) "已开启强提醒闹钟通道" else "已关闭强提醒闹钟通道")
-                            }
+                            saveReminder(if (checked) "已开启强提醒闹钟通道" else "已关闭强提醒闹钟通道") { it.copy(alarmClockMode = checked) }
                         }
                     )
                 }
@@ -969,28 +1044,14 @@ private fun ReminderCard(
                         checked = current.xiaomiFocusEnabled,
                         modifier = Modifier.semantics { contentDescription = "HyperOS 焦点通知" },
                         onCheckedChange = { checked ->
-                            scope.launch {
-                                viewModel.saveReminderSettings(current.copy(xiaomiFocusEnabled = checked))
-                                message(if (checked) "已开启 HyperOS 焦点通知协议" else "已关闭 HyperOS 焦点通知协议")
-                            }
+                            saveReminder(if (checked) "已开启 HyperOS 焦点通知协议" else "已关闭 HyperOS 焦点通知协议") { it.copy(xiaomiFocusEnabled = checked) }
                         }
                     )
                 }
             }
         }
 
-        if (anyReminderEnabled && !hasNotificationPermission) {
-            TextButton(onClick = {
-                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
-                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-                }
-                if (!ExternalAppHelper.openSettings(context, intent)) {
-                    message("无法打开设置，请在系统应用设置中允许通知")
-                }
-            }) { Text("去系统设置开启通知权限") }
-        }
-
-        if (anyReminderEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasExactAlarm) {
+        if (anyReminderEnabled && hasNotificationPermission && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !hasExactAlarm) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "未授予精确闹钟权限，通知时间可能略有延迟",
@@ -1039,10 +1100,11 @@ private fun ReminderCard(
                 }
             }
             Text(
-                if (isBatteryUnrestricted) {
-                    "已自动预排未来 14 天闹钟；也可在桌面添加「课间 · 今日焦点 / 今日清单」小组件，免后台直接看课。"
-                } else {
-                    "省电策略未设为「无限制」，锁屏或不在前台时提醒容易被系统拦截；已自动预排未来 14 天闹钟，建议设无限制并开自启动后点下方 10 秒实测。"
+                when {
+                    !hasNotificationPermission -> "请先允许通知。授权后会按设置预排未来 14 天闹钟。"
+                    !anyReminderEnabled -> "开启提醒后，会按设置预排未来 14 天闹钟。"
+                    isBatteryUnrestricted -> "按设置预排未来 14 天闹钟，可用下方测试检查锁屏送达。"
+                    else -> "按设置预排未来 14 天闹钟。如锁屏收不到提醒，请把省电策略设为「无限制」并允许自启动。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1087,6 +1149,13 @@ private fun ReminderCard(
 private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (String) -> Unit) {
     val appearance = state.appearanceSettings
     val scope = rememberCoroutineScope()
+    fun update(success: String? = null, change: (AppearanceSettings) -> AppearanceSettings) {
+        scope.launch {
+            viewModel.updateAppearance(change)
+                .onSuccess { success?.let(message) }
+                .onFailure { message("外观设置未能保存，请重试") }
+        }
+    }
     val pickMediaLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -1124,6 +1193,12 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
     }
 
     SettingsCard(title = "外观与背景", subtitle = appearanceSubtitle) {
+        var dim by remember(appearance.backgroundDimAlpha) {
+            mutableFloatStateOf(appearance.backgroundDimAlpha.coerceIn(0.15f, 0.85f))
+        }
+        var opacity by remember(appearance.cardAlpha) {
+            mutableFloatStateOf(appearance.cardAlpha.coerceIn(0.65f, 1f))
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("启用自定义背景", style = MaterialTheme.typography.titleMedium)
@@ -1140,9 +1215,8 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                     if (checked && previewBitmap == null) {
                         chooseBackground()
                     } else {
-                        scope.launch {
-                            viewModel.saveAppearanceSettings(appearance.copy(customBackgroundEnabled = checked))
-                            message(if (checked) "已开启自定义背景" else "已切回默认纯色背景")
+                        update(if (checked) "已开启自定义背景" else "已切回默认纯色背景") {
+                            it.copy(customBackgroundEnabled = checked)
                         }
                     }
                 }
@@ -1166,12 +1240,15 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                 Box(
                     Modifier
                         .matchParentSize()
-                        .background(MaterialTheme.colorScheme.background.copy(alpha = appearance.backgroundDimAlpha.coerceIn(0.15f, 0.85f)))
+                        .background(MaterialTheme.colorScheme.background.copy(alpha = dim))
                 )
                 Text(
                     if (appearance.customBackgroundEnabled) "当前背景效果预览" else "背景图已保留（当前未启用）",
                     style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.align(Alignment.Center)
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = opacity), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
             }
         }
@@ -1188,7 +1265,8 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                     onClick = {
                         scope.launch {
                             viewModel.clearCustomBackground()
-                            message("已清除自定义背景")
+                                .onSuccess { message("已清除自定义背景") }
+                                .onFailure { message("未能清除背景，请重试") }
                         }
                     }
                 ) {
@@ -1206,14 +1284,14 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                 FilterChip(
                     selected = appearance.backgroundScope == BackgroundScope.ALL_TABS,
                     onClick = {
-                        scope.launch { viewModel.saveAppearanceSettings(appearance.copy(backgroundScope = BackgroundScope.ALL_TABS)) }
+                        update { it.copy(backgroundScope = BackgroundScope.ALL_TABS) }
                     },
                     label = { Text("全应用四页") }
                 )
                 FilterChip(
                     selected = appearance.backgroundScope == BackgroundScope.SCHEDULE_AND_TODAY,
                     onClick = {
-                        scope.launch { viewModel.saveAppearanceSettings(appearance.copy(backgroundScope = BackgroundScope.SCHEDULE_AND_TODAY)) }
+                        update { it.copy(backgroundScope = BackgroundScope.SCHEDULE_AND_TODAY) }
                     },
                     label = { Text("仅课表与今日") }
                 )
@@ -1221,14 +1299,16 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
 
             Column {
                 Text(
-                    "背景遮罩深浅（${(appearance.backgroundDimAlpha * 100).toInt()}%）",
+                    "背景遮罩深浅（${(dim * 100).toInt()}%）",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Slider(
-                    value = appearance.backgroundDimAlpha,
-                    onValueChange = { alpha ->
-                        scope.launch { viewModel.saveAppearanceSettings(appearance.copy(backgroundDimAlpha = alpha)) }
+                    value = dim,
+                    onValueChange = { dim = it },
+                    onValueChangeFinished = {
+                        val committed = dim
+                        if (committed != appearance.backgroundDimAlpha) update { it.copy(backgroundDimAlpha = committed) }
                     },
                     valueRange = 0.15f..0.85f
                 )
@@ -1236,14 +1316,16 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
 
             Column {
                 Text(
-                    "卡片不透明度（${(appearance.cardAlpha * 100).toInt()}%）",
+                    "卡片不透明度（${(opacity * 100).toInt()}%）",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Slider(
-                    value = appearance.cardAlpha,
-                    onValueChange = { alpha ->
-                        scope.launch { viewModel.saveAppearanceSettings(appearance.copy(cardAlpha = alpha)) }
+                    value = opacity,
+                    onValueChange = { opacity = it },
+                    onValueChangeFinished = {
+                        val committed = opacity
+                        if (committed != appearance.cardAlpha) update { it.copy(cardAlpha = committed) }
                     },
                     valueRange = 0.65f..1.0f
                 )
@@ -1265,9 +1347,7 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                 checked = appearance.showWeekTeacher,
                 modifier = Modifier.semantics { contentDescription = "课块显示任课教师" },
                 onCheckedChange = { checked ->
-                    scope.launch {
-                        viewModel.saveAppearanceSettings(appearance.copy(showWeekTeacher = checked))
-                    }
+                    update { it.copy(showWeekTeacher = checked) }
                 }
             )
         }
@@ -1284,9 +1364,7 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                 checked = appearance.showNonCurrentWeekCourses,
                 modifier = Modifier.semantics { contentDescription = "淡色显示非本周课程" },
                 onCheckedChange = { checked ->
-                    scope.launch {
-                        viewModel.saveAppearanceSettings(appearance.copy(showNonCurrentWeekCourses = checked))
-                    }
+                    update { it.copy(showNonCurrentWeekCourses = checked) }
                 }
             )
         }
@@ -1299,7 +1377,7 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
         )
         Column {
             var widgetAlphaDraft by remember(appearance.widgetBackgroundAlpha) {
-                mutableStateOf(appearance.widgetBackgroundAlpha)
+                mutableFloatStateOf(appearance.widgetBackgroundAlpha)
             }
             Text(
                 "小组件背景不透明度（${(widgetAlphaDraft * 100).toInt()}%）",
@@ -1312,9 +1390,7 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                 onValueChangeFinished = {
                     val committed = widgetAlphaDraft
                     if (committed != appearance.widgetBackgroundAlpha) {
-                        scope.launch {
-                            viewModel.saveAppearanceSettings(appearance.copy(widgetBackgroundAlpha = committed))
-                        }
+                        update { it.copy(widgetBackgroundAlpha = committed) }
                     }
                 },
                 valueRange = 0.45f..1.0f
@@ -1334,9 +1410,8 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
                     checked = appearance.widgetUseDynamicColor,
                     modifier = Modifier.semantics { contentDescription = "小组件跟随系统动态取色" },
                     onCheckedChange = { checked ->
-                        scope.launch {
-                            viewModel.saveAppearanceSettings(appearance.copy(widgetUseDynamicColor = checked))
-                            message(if (checked) "已开启小组件系统动态取色" else "已切回课间默认小组件配色")
+                        update(if (checked) "已开启小组件系统动态取色" else "已切回课间默认小组件配色") {
+                            it.copy(widgetUseDynamicColor = checked)
                         }
                     }
                 )
@@ -1344,6 +1419,11 @@ private fun AppearanceCard(state: UiState, viewModel: AppViewModel, message: (St
         }
     }
 }
+
+private val periodDraftSaver = listSaver<List<PeriodTime>, String>(
+    save = { periods -> periods.flatMap { listOf(it.start, it.end) } },
+    restore = { values -> values.chunked(2).mapIndexed { i, pair -> PeriodTime(i + 1, pair[0], pair[1]) } }
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -1354,11 +1434,15 @@ private fun SemesterAndPeriodsCard(
     onViewArchive: (ArchivedSemesterEntity) -> Unit,
     message: (String) -> Unit
 ) {
-    var monday by remember(state.settings.firstWeekMonday) { mutableStateOf(state.settings.firstWeekMonday) }
-    var weeks by remember(state.settings.totalWeeks) { mutableStateOf(state.settings.totalWeeks.toString()) }
-    var periods by remember(state.settings.periods) { mutableStateOf(state.settings.periods) }
-    var showManualAdjust by remember { mutableStateOf(false) }
-    var editPeriodsExpanded by remember { mutableStateOf(false) }
+    val settings = state.settings
+    var monday by key(settings.firstWeekMonday, settings.totalWeeks) { rememberSaveable { mutableStateOf(settings.firstWeekMonday) } }
+    var weeks by key(settings.firstWeekMonday, settings.totalWeeks) { rememberSaveable { mutableStateOf(settings.totalWeeks.toString()) } }
+    // Saving the semester's dates must not discard the independent hours draft.
+    var periods by key(settings.periods) {
+        rememberSaveable(stateSaver = periodDraftSaver) { mutableStateOf(settings.periods) }
+    }
+    var showManualAdjust by rememberSaveable { mutableStateOf(false) }
+    var editPeriodsExpanded by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val sitMonday = SampleData.SIT_2026_FALL_FIRST_MONDAY.toString()
     val fengxianPreset = remember { fengxianPeriodTimes() }
@@ -1432,10 +1516,10 @@ private fun SemesterAndPeriodsCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     FilterChip(
-                        selected = monday.trim() == sitMonday,
+                        selected = editorDate(monday) == sitMonday,
                         onClick = {
                             scope.launch {
-                                val safeWeeks = maxOf(weeks.toIntOrNull() ?: 20, 19)
+                                val safeWeeks = maxOf(weeks.trim().toIntOrNull() ?: settings.totalWeeks, 19)
                                 val result = viewModel.saveSemester(sitMonday, safeWeeks)
                                 message(if (result.isSuccess) "已切换为 2026秋上应大第1周（$sitMonday）" else result.exceptionOrNull()?.message ?: "切换失败")
                             }
@@ -1443,17 +1527,14 @@ private fun SemesterAndPeriodsCard(
                         label = { Text("2026秋上应大(9月14)") }
                     )
                 }
-                OutlinedTextField(
-                    value = monday,
-                    onValueChange = { monday = it },
-                    label = { Text("第一周周一") },
-                    supportingText = { Text("格式：2026-09-14（2026秋校历第1周）；不是新生军训第0周") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                EditorScheduleField(
+                    EditorField.DATE, monday, { monday = it }, "第一周周一", "2026-09-14",
+                    error = null, enabled = true, modifier = Modifier.fillMaxWidth(),
+                    hint = "选择校历第 1 周的周一"
                 )
                 OutlinedTextField(
                     value = weeks,
-                    onValueChange = { weeks = it.filter(Char::isDigit).take(2) },
+                    onValueChange = { weeks = normalizeEditorNumber(it) },
                     label = { Text("学期总周数") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -1461,7 +1542,7 @@ private fun SemesterAndPeriodsCard(
                 )
                 Button(onClick = {
                     scope.launch {
-                        val result = viewModel.saveSemester(monday.trim(), weeks.toIntOrNull() ?: 0)
+                        val result = viewModel.saveSemester(editorDate(monday), weeks.trim().toIntOrNull() ?: 0)
                         message(if (result.isSuccess) "学期设置已保存" else result.exceptionOrNull()?.message ?: "保存失败")
                     }
                 }, modifier = Modifier.fillMaxWidth()) { Text("保存学期设置") }
@@ -1505,6 +1586,9 @@ private fun SemesterAndPeriodsCard(
                     Text(if (editPeriodsExpanded) "收起作息编辑" else "编辑每节时间")
                 }
                 if (editPeriodsExpanded) {
+                    val normalized = remember(periods) {
+                        periods.map { it.copy(start = editorTime(it.start), end = editorTime(it.end)) }
+                    }
                     periods.forEachIndexed { index, period ->
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("${index + 1}", style = MaterialTheme.typography.labelLarge, modifier = Modifier.width(22.dp))
@@ -1530,7 +1614,7 @@ private fun SemesterAndPeriodsCard(
                             onClick = { periods = periods.dropLast(1) },
                             modifier = Modifier.weight(1f)
                         ) { Text("删最后一节") }
-                        val nextSuggested = ScheduleLogic.suggestNextPeriodTime(periods)
+                        val nextSuggested = ScheduleLogic.suggestNextPeriodTime(normalized)
                         OutlinedButton(
                             enabled = periods.size < 20 && nextSuggested != null,
                             onClick = { nextSuggested?.let { periods = periods + it } },
@@ -1539,7 +1623,7 @@ private fun SemesterAndPeriodsCard(
                     }
                     Button(onClick = {
                         scope.launch {
-                            val result = viewModel.savePeriods(periods)
+                            val result = viewModel.savePeriods(normalized)
                             message(if (result.isSuccess) "作息时间已保存" else result.exceptionOrNull()?.message ?: "保存失败")
                         }
                     }, modifier = Modifier.fillMaxWidth()) { Text("保存作息时间") }
@@ -1555,11 +1639,14 @@ private fun SettingsCard(
     subtitle: String,
     collapsible: Boolean = true,
     initiallyExpanded: Boolean = false,
+    expandedOverride: Boolean? = null,
+    onExpanded: ((Boolean) -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
-    var expanded by rememberSaveable(title, collapsible, initiallyExpanded) {
+    var localExpanded by rememberSaveable(title, collapsible, initiallyExpanded) {
         mutableStateOf(!collapsible || initiallyExpanded)
     }
+    val expanded = expandedOverride ?: localExpanded
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(alpha = LocalCardAlpha.current),
         shape = RoundedCornerShape(18.dp),
@@ -1571,7 +1658,7 @@ private fun SettingsCard(
                     .fillMaxWidth()
                     .then(
                         if (collapsible) {
-                            Modifier.clickable { expanded = !expanded }
+                            Modifier.clickable { if (onExpanded != null) onExpanded(!expanded) else localExpanded = !expanded }
                         } else {
                             Modifier
                         }

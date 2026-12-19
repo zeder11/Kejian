@@ -13,6 +13,7 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 
 private data class TodayWidgetRow(
+    val start: LocalTime?,
     val title: String,
     val meta: String,
     val status: String,
@@ -26,8 +27,9 @@ class TodayListWidgetService : RemoteViewsService() {
         TodayListViewsFactory(applicationContext)
 }
 
-private class TodayListViewsFactory(
-    private val context: Context
+internal class TodayListViewsFactory(
+    private val context: Context,
+    private val clock: () -> LocalDateTime = LocalDateTime::now
 ) : RemoteViewsService.RemoteViewsFactory {
     private var rows: List<TodayWidgetRow> = emptyList()
     private var theme: WidgetThemeColors = WidgetThemeColors(
@@ -57,7 +59,7 @@ private class TodayListViewsFactory(
                 val appearance = app.repository.currentAppearanceSettings()
                 theme = WidgetAppearanceHelper.resolveTheme(context, appearance)
 
-                val now = LocalDateTime.now()
+                val now = clock()
                 val today = now.toLocalDate()
                 val nowTime = now.toLocalTime()
                 val list = mutableListOf<TodayWidgetRow>()
@@ -71,6 +73,7 @@ private class TodayListViewsFactory(
                         val finished = end != null && !nowTime.isBefore(end)
                         val loc = exam.location.ifBlank { "考场待填" }
                         list += TodayWidgetRow(
+                            start = start,
                             title = "考试 · ${exam.title}",
                             meta = "${exam.startTime}–${exam.endTime} · $loc",
                             status = when {
@@ -92,6 +95,7 @@ private class TodayListViewsFactory(
                         val finished = end != null && !nowTime.isBefore(end)
                         val loc = act.location.ifBlank { act.category.label }
                         list += TodayWidgetRow(
+                            start = start,
                             title = "活动 · ${act.title}",
                             meta = "${act.startTime.orEmpty()}–${act.endTime.orEmpty()} · $loc",
                             status = when {
@@ -130,6 +134,7 @@ private class TodayListViewsFactory(
                     }
                     val prefix = if (occ.course.kind == CourseKind.ACTIVITY) "社团·" else ""
                     list += TodayWidgetRow(
+                        start = occ.start,
                         title = "$prefix${occ.course.name}",
                         meta = "${occ.start}–${occ.end} · $periodLabel · $loc",
                         status = when {
@@ -142,7 +147,8 @@ private class TodayListViewsFactory(
                         finished = finished
                     )
                 }
-                rows = list
+                // Keep ongoing and upcoming entries above completed ones regardless of type.
+                rows = list.sortedWith(compareBy({ it.finished }, { it.start ?: LocalTime.MAX }))
             }
         }
     }
@@ -177,5 +183,5 @@ private class TodayListViewsFactory(
     override fun getLoadingView(): RemoteViews? = null
     override fun getViewTypeCount(): Int = 1
     override fun getItemId(position: Int): Long = position.toLong()
-    override fun hasStableIds(): Boolean = true
+    override fun hasStableIds(): Boolean = false
 }

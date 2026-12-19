@@ -24,9 +24,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -142,7 +143,7 @@ object WeekScheduleImageExporter {
         val weekActivities = snapshot.campusActivities
             .filter { SecondClassLogic.isSchedulable(it) && it.date?.trim() in dateStrings }
             .sortedWith(compareBy({ it.date.orEmpty() }, { it.startTime.orEmpty() }))
-        val activitiesByDate = weekActivities.groupBy { it.date.orEmpty() }
+        val activitiesByDate = weekActivities.groupBy { it.date?.trim().orEmpty() }
         val activeOnline = snapshot.courses
             .filter { it.kind == CourseKind.ONLINE && snapshot.week in it.startWeek..it.endWeek }
             .sortedBy { it.name }
@@ -172,18 +173,43 @@ object WeekScheduleImageExporter {
         )
     }
 
+    internal fun buildFooterLines(data: WeekShareGridData, supplementalDetails: List<String>): List<String> = buildList {
+        // Keep all seven days in the model for the hidden-weekend hint. Only publish the visible dates.
+        val visibleDates = data.days.map { data.plansByDay.getValue(it).date.toString() }.toSet()
+        data.weekExams.filter { it.date in visibleDates }.forEach { exam ->
+            val d = runCatching { LocalDate.parse(exam.date) }.getOrNull()
+            val ds = d?.let { "${it.monthValue}/${it.dayOfMonth}" } ?: exam.date
+            val loc = exam.location.ifBlank { "考场待填" }
+            add("考试 · $ds ${exam.startTime}–${exam.endTime}  ${exam.title}  @ $loc")
+        }
+        data.weekActivities.filter { it.date?.trim() in visibleDates }.forEach { act ->
+            val d = act.date?.trim()?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+            val ds = d?.let { "${it.monthValue}/${it.dayOfMonth}" } ?: act.date.orEmpty()
+            val loc = act.location.ifBlank { act.category.label }
+            add("活动 · $ds ${act.startTime.orEmpty()}–${act.endTime.orEmpty()}  ${act.title}  @ $loc")
+        }
+        if (data.activeOnlineCourses.isNotEmpty()) {
+            val names = data.activeOnlineCourses.joinToString("、") {
+                if (it.platform.isNotBlank()) "${it.name}(${it.platform})" else it.name
+            }
+            add("本周线上课：$names")
+        }
+        addAll(supplementalDetails)
+    }
+
     fun renderWeekBitmap(
         snapshot: WeekShareSnapshot,
         includeWeekend: Boolean
-    ): Bitmap {
-        val data = computeWeekGridData(snapshot, includeWeekend)
+    ): Bitmap = renderWeekBitmap(snapshot, computeWeekGridData(snapshot, includeWeekend))
+
+    internal fun renderWeekBitmap(snapshot: WeekShareSnapshot, data: WeekShareGridData): Bitmap {
         val periods = snapshot.settings.periods
         val periodCount = periods.size.coerceAtLeast(1)
         val dayCount = data.days.size
 
         val outerPad = 48f
         val railWidth = 108f
-        val dayWidth = if (includeWeekend) 172f else 224f
+        val dayWidth = if (dayCount == 7) 172f else 224f
         val widthPx = (outerPad * 2 + railWidth + dayWidth * dayCount).toInt()
 
         val primaryColor = Brand.toArgb()
@@ -219,29 +245,7 @@ object WeekScheduleImageExporter {
             lightColors = lightColors
         )
 
-        val footerLines = buildList {
-            data.weekExams.forEach { exam ->
-                val d = runCatching { LocalDate.parse(exam.date) }.getOrNull()
-                val ds = d?.let { "${it.monthValue}/${it.dayOfMonth}" } ?: exam.date
-                val loc = exam.location.ifBlank { "考场待填" }
-                add("考试 · $ds ${exam.startTime}–${exam.endTime}  ${exam.title}  @ $loc")
-            }
-            data.weekActivities.forEach { act ->
-                val d = act.date?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
-                val ds = d?.let { "${it.monthValue}/${it.dayOfMonth}" } ?: act.date.orEmpty()
-                val loc = act.location.ifBlank { act.category.label }
-                add("活动 · $ds ${act.startTime.orEmpty()}–${act.endTime.orEmpty()}  ${act.title}  @ $loc")
-            }
-            if (data.activeOnlineCourses.isNotEmpty()) {
-                val names = data.activeOnlineCourses.joinToString("、") {
-                    if (it.platform.isNotBlank()) "${it.name}(${it.platform})" else it.name
-                }
-                add("本周线上课：$names")
-            }
-            preparedBlocks.supplementalDetails.forEach { detail ->
-                add(detail)
-            }
-        }
+        val footerLines = buildFooterLines(data, preparedBlocks.supplementalDetails)
 
         val contentWidthPx = (widthPx - outerPad * 2).toInt()
         val footerTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -759,11 +763,16 @@ object WeekScheduleImageExporter {
         val safeWeek = snapshot.week.coerceAtLeast(1)
         val seq = cacheFileCounter.incrementAndGet()
         val outFile = File(dir, "kejian_week_${safeWeek}_${nowMs}_$seq.png")
-        outFile.outputStream().use { out ->
-            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) { "生成分享图片失败" }
-            out.flush()
+        try {
+            outFile.outputStream().use { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) { "生成分享图片失败" }
+                out.flush()
+            }
+            return outFile
+        } catch (failure: Throwable) {
+            runCatching { outFile.delete() }
+            throw failure
         }
-        return outFile
     }
 
     fun createShareIntent(context: Context, snapshot: WeekShareSnapshot, file: File): Intent {
@@ -782,6 +791,7 @@ object WeekScheduleImageExporter {
 private data class RenderedWeekPreview(
     val snapshot: WeekShareSnapshot,
     val includeWeekend: Boolean,
+    val hasWeekendActivity: Boolean,
     val bitmap: Bitmap
 )
 
@@ -794,48 +804,59 @@ internal fun WeekSharePreviewDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val probeGrid = remember(snapshot) { WeekScheduleImageExporter.computeWeekGridData(snapshot, includeWeekend = true) }
     var includeWeekend by rememberSaveable(snapshot.week, snapshot.monday.toString(), initialIncludeWeekend) {
         mutableStateOf(initialIncludeWeekend)
     }
     var previewState by remember { mutableStateOf<RenderedWeekPreview?>(null) }
     var previewError by remember { mutableStateOf<String?>(null) }
+    var renderAttempt by remember { mutableIntStateOf(0) }
+    var operationError by remember { mutableStateOf<String?>(null) }
     var pendingSaveWeekend by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    var pendingBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var busy by remember { mutableStateOf(false) }
+    val canStart = !busy && pendingSaveWeekend == null
 
-    LaunchedEffect(snapshot, includeWeekend) {
+    LaunchedEffect(snapshot, includeWeekend, renderAttempt) {
+        val renderWeekend = includeWeekend
         previewState = null
         previewError = null
+        operationError = null
         var unpublished: Bitmap? = null
         try {
-            val rendered = withContext(Dispatchers.Default) {
-                WeekScheduleImageExporter.renderWeekBitmap(snapshot, includeWeekend).also { unpublished = it }
+            previewState = withContext(Dispatchers.Default) {
+                val grid = WeekScheduleImageExporter.computeWeekGridData(snapshot, renderWeekend)
+                val bitmap = WeekScheduleImageExporter.renderWeekBitmap(snapshot, grid).also { unpublished = it }
+                RenderedWeekPreview(snapshot, renderWeekend, grid.hasWeekendActivity, bitmap)
             }
-            previewState = RenderedWeekPreview(snapshot, includeWeekend, rendered)
             // Compose can retain published bitmaps for drawing after the preview changes.
             unpublished = null
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: OutOfMemoryError) {
+            previewError = "生成图片时内存不足，请释放内存后重试"
         } catch (_: Exception) {
-            previewError = "预览生成失败，请重新打开分享预览"
+            previewError = "预览生成失败，请重试"
         } finally {
             unpublished?.recycle()
         }
     }
 
-    val currentBmp = previewState
-        ?.takeIf { it.snapshot == snapshot && it.includeWeekend == includeWeekend }
-        ?.bitmap
+    fun activePreview() = previewState?.takeIf { it.snapshot == snapshot && it.includeWeekend == includeWeekend }
+    val preview = activePreview()
+    val currentBmp = preview?.bitmap
 
     val saveLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("image/png")) { uri ->
         val targetWeekend = pendingSaveWeekend ?: includeWeekend
+        val selectedBitmap = pendingBitmap
         pendingSaveWeekend = null
+        pendingBitmap = null
         if (uri != null) {
             busy = true
             scope.launch {
                 var temporary: Bitmap? = null
                 try {
-                    val cachedMatch = previewState
+                    // Preserve the exact preview selected before opening the system picker.
+                    val cachedMatch = selectedBitmap ?: previewState
                         ?.takeIf { it.snapshot == snapshot && it.includeWeekend == targetWeekend }
                         ?.bitmap
                     val bmpToWrite = cachedMatch ?: withContext(Dispatchers.Default) {
@@ -847,8 +868,10 @@ internal fun WeekSharePreviewDialog(
                     message("周课表图片已保存")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (failure: Exception) {
-                    message("保存失败：${failure.message ?: "无法写入所选文件"}")
+                } catch (_: OutOfMemoryError) {
+                    operationError = "保存图片时内存不足，请释放内存后重试"
+                } catch (_: Exception) {
+                    operationError = "保存失败，请检查可用空间或更换保存位置后重试"
                 } finally {
                     temporary?.recycle()
                     busy = false
@@ -859,7 +882,14 @@ internal fun WeekSharePreviewDialog(
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text("分享周课表图片") },
+        title = {
+            Column {
+                Text("分享周课表图片")
+                operationError?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -873,30 +903,29 @@ internal fun WeekSharePreviewDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = !busy) { includeWeekend = !includeWeekend }
+                            .clickable(enabled = canStart) { includeWeekend = !includeWeekend }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("包含周六、周日", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                            if (!includeWeekend && probeGrid.hasWeekendActivity) {
+                            Text(
+                                if (includeWeekend) "导出周一至周日 7 天课表" else "仅导出周一至周五 5 天课表",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (!includeWeekend && preview?.hasWeekendActivity == true) {
                                 Text(
-                                    "当前收起的周末有排课、调休补课或考试，可开启包含周末",
+                                    "周末安排已从课表和页脚中排除",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.primary
-                                )
-                            } else {
-                                Text(
-                                    if (includeWeekend) "导出周一至周日 7 天课表" else "仅导出周一至周五 5 天课表",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }
                         Switch(
                             checked = includeWeekend,
-                            enabled = !busy,
-                            onCheckedChange = { if (!busy) includeWeekend = it }
+                            enabled = canStart,
+                            onCheckedChange = { if (canStart) includeWeekend = it }
                         )
                     }
                 }
@@ -909,16 +938,23 @@ internal fun WeekSharePreviewDialog(
                         contentAlignment = Alignment.Center
                     ) {
                         val error = previewError
-                        if (error == null) CircularProgressIndicator() else Text(error)
+                        if (error == null) {
+                            CircularProgressIndicator()
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(error, color = MaterialTheme.colorScheme.error)
+                                TextButton(onClick = { renderAttempt++ }) { Text("重新生成") }
+                            }
+                        }
                     }
                 } else {
                     Image(
                         bitmap = currentBmp.asImageBitmap(),
                         contentDescription = "周课表成图预览",
-                        contentScale = ContentScale.FillWidth,
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 360.dp)
+                            .aspectRatio(currentBmp.width.toFloat() / currentBmp.height)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Paper)
                     )
@@ -928,19 +964,25 @@ internal fun WeekSharePreviewDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
-                    enabled = !busy && currentBmp != null,
+                    enabled = canStart && currentBmp != null,
                     onClick = {
+                        if (busy || pendingSaveWeekend != null) return@OutlinedButton
+                        pendingBitmap = activePreview()?.bitmap ?: return@OutlinedButton
                         pendingSaveWeekend = includeWeekend
+                        operationError = null
                         if (!ExternalAppHelper.tryLaunch { saveLauncher.launch("${snapshot.suggestedFileBaseName}.png") }) {
                             pendingSaveWeekend = null
-                            message("无法打开文件保存界面，请检查文件管理应用是否可用")
+                            pendingBitmap = null
+                            operationError = "无法打开文件保存界面，请检查文件管理应用是否可用"
                         }
                     }
                 ) { Text("保存 PNG") }
                 Button(
-                    enabled = !busy && currentBmp != null,
+                    enabled = canStart && currentBmp != null,
                     onClick = {
-                        val bmp = currentBmp ?: return@Button
+                        if (busy || pendingSaveWeekend != null) return@Button
+                        val bmp = activePreview()?.bitmap ?: return@Button
+                        operationError = null
                         busy = true
                         scope.launch {
                             try {
@@ -949,12 +991,14 @@ internal fun WeekSharePreviewDialog(
                                 }
                                 val chooser = WeekScheduleImageExporter.createShareIntent(context, snapshot, file)
                                 if (!ExternalAppHelper.tryLaunch { context.startActivity(chooser) }) {
-                                    message("无法打开系统分享，请检查接收图片的应用是否可用")
+                                    operationError = "无法打开系统分享，请检查接收图片的应用是否可用"
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
-                            } catch (failure: Exception) {
-                                message("分享失败：${failure.message ?: "无法生成分享文件"}")
+                            } catch (_: OutOfMemoryError) {
+                                operationError = "分享图片时内存不足，请释放内存后重试"
+                            } catch (_: Exception) {
+                                operationError = "分享失败，请检查可用空间或改用保存 PNG"
                             } finally {
                                 busy = false
                             }

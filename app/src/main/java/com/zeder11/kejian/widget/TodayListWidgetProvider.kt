@@ -67,15 +67,10 @@ class TodayListWidgetProvider : AppWidgetProvider() {
             }
             val eyebrow = "$weekText · ${weekdayName(today.dayOfWeek.value)} ${today.monthValue}/${today.dayOfMonth}$overrideTag"
 
-            val summaryBadge = when {
-                todayPlan.dayOverride?.type == DayOverrideType.SKIP && todayActivities.isEmpty() -> "放假停课"
-                todayPlan.occurrences.isNotEmpty() && todayActivities.isNotEmpty() ->
-                    "今日 ${todayPlan.occurrences.size} 节 · ${todayActivities.size} 活动"
-                todayExams.isNotEmpty() && todayPlan.occurrences.isEmpty() -> "${todayExams.size} 场考试"
-                todayActivities.isNotEmpty() && todayPlan.occurrences.isEmpty() -> "${todayActivities.size} 项活动"
-                todayPlan.occurrences.isEmpty() -> "今日无课"
-                else -> "今日 ${todayPlan.occurrences.size} 节"
-            }
+            val summaryBadge = todayWidgetBadge(
+                todayPlan.occurrences.size, todayExams.size, todayActivities.size,
+                todayPlan.dayOverride?.type == DayOverrideType.SKIP
+            )
 
             val emptyText = when {
                 courses.isEmpty() -> "还没有导入课表，点击这里添加或从教务同步"

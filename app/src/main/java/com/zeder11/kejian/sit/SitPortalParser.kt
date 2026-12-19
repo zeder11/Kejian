@@ -1,5 +1,6 @@
 package com.zeder11.kejian.sit
 
+import com.zeder11.kejian.BuildConfig
 import com.zeder11.kejian.data.CampusActivityEntity
 import com.zeder11.kejian.data.CampusActivityStatus
 import com.zeder11.kejian.data.CardRecordEntity
@@ -45,14 +46,16 @@ data class ParsedPortalSchedule(
     val skippedReasons: List<String> = emptyList(),
     val practiceNotes: List<String> = emptyList(),
     val onlineCandidates: List<CourseEntity> = emptyList(),
-    val requiredTotalWeeks: Int = 20
+    val requiredTotalWeeks: Int = 20,
+    val receivedCount: Int = 0
 )
 
 data class PortalScheduleDiff(
     val addedCourses: List<CourseEntity>,
     val updatedCourses: List<CourseEntity>,
     val unchangedCourses: List<CourseEntity>,
-    val removedScheduledCourses: List<CourseEntity>
+    val removedScheduledCourses: List<CourseEntity>,
+    val changes: List<PortalCourseChange> = emptyList()
 ) {
     val hasChanges: Boolean
         get() = addedCourses.isNotEmpty() || updatedCourses.isNotEmpty() || removedScheduledCourses.isNotEmpty()
@@ -91,7 +94,8 @@ data class ParsedEcardSync(
     val electricityRemainingKwh: Double? = null,
     val authToken: String? = null,
     val boundRoomParamsJson: String? = null,
-    val sections: EcardSyncSections
+    val sections: EcardSyncSections,
+    internal val visibleRoomMatches: Boolean = false
 )
 
 enum class SecondClassSyncStatus { COMPLETE, PARTIAL, EMPTY, FAILED }
@@ -130,7 +134,13 @@ data class ParsedJwxtAll(
     val exams: Result<List<ExamEntity>>,
     val grades: Result<List<GradeEntity>>,
     val examsPartial: Boolean = false,
-    val gradesPartial: Boolean = false
+    val gradesPartial: Boolean = false,
+    val examStats: JwxtReadStats = JwxtReadStats(),
+    val gradeStats: JwxtReadStats = JwxtReadStats(),
+    val examDiagnostic: String = "",
+    val pendingExamSnapshot: List<String>? = null,
+    // Visible in this result only. Partial pages must never replace the last complete cache.
+    val unconfirmedPendingExams: List<String> = emptyList()
 ) {
     val queriedSemesterLabel: String
         get() {
@@ -280,7 +290,11 @@ object SitPortalParser {
         }
 
         for (el in array) {
-            val obj = el as? JsonObject ?: continue
+            if (el !is JsonObject) {
+                skipped++
+                continue
+            }
+            val obj = el
             val name = obj.str("kcmc").trim()
             val teacher = obj.str("xm").ifBlank { obj.str("jsxm") }.trim()
             val sectionId = obj.str("jxb_id").trim().ifBlank { null }
@@ -357,9 +371,12 @@ object SitPortalParser {
         }
 
         val practiceNotes = practice.orEmpty().mapNotNull { el ->
-            val obj = el as? JsonObject ?: return@mapNotNull null
-            val name = obj.str("kcmc").ifBlank { obj.str("sjkcgs") }.trim()
-            if (name.isBlank()) return@mapNotNull null
+            val obj = el as? JsonObject
+            val name = obj?.str("kcmc").orEmpty().ifBlank { obj?.str("sjkcgs").orEmpty() }.trim()
+            if (obj == null || name.isBlank()) {
+                skipped++
+                return@mapNotNull null
+            }
             val teacher = obj.str("jsxm").ifBlank { obj.str("xm") }.trim()
             val weeks = obj.str("qsjsz").ifBlank { obj.str("zcd") }.trim()
             val extraHint = listOf(obj.str("cdmc"), obj.str("xkbz"), obj.str("kcxzmc"), obj.str("sjkcgs"))
@@ -411,6 +428,7 @@ object SitPortalParser {
         ParsedPortalSchedule(
             courses = finalCourses,
             sessions = sessions,
+            receivedCount = array.size + practice.orEmpty().size,
             skippedCount = skipped,
             skippedReasons = skippedReasons.distinct(),
             practiceNotes = practiceNotes,
@@ -419,15 +437,21 @@ object SitPortalParser {
         )
     }
 
+    private val examDate = Regex("""(?<!\p{Nd})(\d{4})[-年/](\d{1,2})[-月/](\d{1,2})(?!\p{Nd})""")
+    private val examTimeRange = Regex(
+        """(?<!\p{Nd})(?<!\p{Nd}:)(\d{1,2}:\d{2})[\s　]*[-~至–—～−‐‑﹣][\s　]*(\d{1,2}:\d{2})(?![\p{Nd}:])"""
+    )
+
     /** Parses Zhengfang exam datetime string like "2026-12-28(09:00-11:00)" into (date, start, end). */
     fun parseExamDateTime(raw: String): Triple<String, String, String>? {
-        val dateMatch = Regex("(\\d{4})[-年/](\\d{1,2})[-月/](\\d{1,2})").find(raw) ?: return null
+        val text = raw.replace('：', ':').replace('－', '-')
+        val dateMatch = examDate.find(text) ?: return null
         val y = dateMatch.groupValues[1].toInt()
         val m = dateMatch.groupValues[2].toInt()
         val d = dateMatch.groupValues[3].toInt()
         val date = runCatching { LocalDate.of(y, m, d) }.getOrNull() ?: return null
 
-        val timeMatch = Regex("(\\d{1,2}:\\d{2})\\s*[-~至–—]\\s*(\\d{1,2}:\\d{2})").find(raw) ?: return null
+        val timeMatch = examTimeRange.find(text) ?: return null
         val start = parseClock(timeMatch.groupValues[1]) ?: return null
         val end = parseClock(timeMatch.groupValues[2]) ?: return null
         if (!end.isAfter(start)) return null
@@ -444,55 +468,90 @@ object SitPortalParser {
 
     /** Parses Zhengfang exam JSON (`items` / array) into [ExamEntity] list. */
     fun parseZhengfangExamsJson(rawJson: String, existingCourses: List<CourseEntity> = emptyList()): Result<List<ExamEntity>> =
-        runCatching {
-            val root = json.parseToJsonElement(rawJson)
-            val array = extractItemsArray(root)
-            val courseByName = existingCourses.associateBy { it.name.trim() }
-            val result = mutableListOf<ExamEntity>()
-            var colorCounter = 0
+        runCatching { parseExamRows(extractItemsArray(json.parseToJsonElement(rawJson)), existingCourses) }
 
-            for (el in array) {
-                val obj = el as? JsonObject ?: continue
-                val name = obj.str("kcmc").ifBlank { obj.str("课程名称") }.trim()
-                val rawTime = obj.str("kssj").ifBlank { obj.str("考试时间") }
-                val parsed = parseExamDateTime(rawTime) ?: continue
-                if (name.isBlank()) continue
-                val room = obj.str("cdmc").ifBlank { obj.str("考试地点") }.trim()
-                val seat = obj.str("zwh").ifBlank { obj.str("座位号") }.trim()
-                val location = listOf(room, if (seat.isNotBlank()) "${seat}座" else "").filter { it.isNotBlank() }.joinToString(" · ")
-                val note = listOf(obj.str("ksmc"), obj.str("ksfs")).filter { it.isNotBlank() }.joinToString(" · ")
-                val matchedCourse = courseByName[name]
-                result += ExamEntity(
-                    id = UUID.randomUUID().toString(),
-                    title = if (name.endsWith("考试")) name else "${name}考试",
-                    courseId = matchedCourse?.id,
-                    date = parsed.first,
-                    startTime = parsed.second,
-                    endTime = parsed.third,
-                    location = location,
-                    note = note,
-                    colorIndex = matchedCourse?.colorIndex ?: (colorCounter++ % 6)
-                )
+    private class JwxtOmissions {
+        val pendingTitles = mutableListOf<String>()
+        var conflictingGrades = 0
+        val examDiagnostics = if (BuildConfig.DEBUG) ExamRowDiagnostics() else null
+    }
+
+    private fun parseExamRows(
+        array: JsonArray,
+        existingCourses: List<CourseEntity>,
+        omissions: JwxtOmissions = JwxtOmissions(),
+        localTimes: LocalExamTimes? = null
+    ): List<ExamEntity> {
+        val courseByName = existingCourses.associateBy { it.name.trim() }
+        val result = mutableListOf<ExamEntity>()
+        var colorCounter = 0
+
+        for (el in array) {
+            if (el !is JsonObject) {
+                omissions.examDiagnostics?.add(el)
+                continue
             }
-            require(result.isNotEmpty()) { "未解析到包含有效日期和时间的考试记录" }
-            result
+            val obj = el
+            val name = obj.str("kcmc").ifBlank { obj.str("课程名称") }.trim()
+            val title = if (name.endsWith("考试")) name else "${name}考试"
+            val rawTime = obj.str("kssj").ifBlank { obj.str("考试时间") }
+            val parsed = parseExamDateTime(rawTime)
+            if (name.isBlank() || parsed == null) {
+                val timePending = obj.hasPendingExamTime()
+                val pending = name.isNotBlank() && timePending
+                if (pending) omissions.pendingTitles.add(title)
+                if (parsed == null && !timePending) localTimes?.capture(obj)
+                omissions.examDiagnostics?.add(obj, pending)
+                continue
+            }
+            val room = obj.str("cdmc").ifBlank { obj.str("考试地点") }.trim()
+            val seat = obj.str("zwh").ifBlank { obj.str("座位号") }.trim()
+            val location = listOf(room, if (seat.isNotBlank()) "${seat}座" else "").filter { it.isNotBlank() }.joinToString(" · ")
+            val note = listOf(obj.str("ksmc"), obj.str("ksfs")).filter { it.isNotBlank() }.joinToString(" · ")
+            val matchedCourse = courseByName[name]
+            result += ExamEntity(
+                id = UUID.randomUUID().toString(),
+                title = title,
+                courseId = matchedCourse?.id,
+                date = parsed.first,
+                startTime = parsed.second,
+                endTime = parsed.third,
+                location = location,
+                note = note,
+                colorIndex = matchedCourse?.colorIndex ?: (colorCounter++ % 6)
+            )
         }
+        require(result.isNotEmpty() || (array.isNotEmpty() && omissions.pendingTitles.size == array.size)) {
+            val message = "未解析到包含有效日期和时间的考试记录"
+            if (BuildConfig.DEBUG) {
+                message + omissions.examDiagnostics?.summary()?.takeIf { it.isNotBlank() }?.let { "\n脱敏诊断\n$it" }.orEmpty()
+            } else message
+        }
+        return result
+    }
 
     /** Parses Zhengfang grades JSON (`items` / array) into [GradeEntity] list. */
     fun parseZhengfangGradesJson(rawJson: String): Result<List<GradeEntity>> = runCatching {
-        val root = json.parseToJsonElement(rawJson)
-        val array = extractItemsArray(root)
+        parseGradeRows(extractItemsArray(json.parseToJsonElement(rawJson)))
+    }
+
+    private fun parseGradeRows(array: JsonArray, omissions: JwxtOmissions = JwxtOmissions()): List<GradeEntity> {
         val result = mutableListOf<GradeEntity>()
+        // GradeEntity has no persisted course code. Never pick a winner for distinct codes in one batch.
+        val codes = mutableMapOf<Triple<String, String, String>, String>()
+        val ambiguous = mutableSetOf<Triple<String, String, String>>()
 
         for (el in array) {
             val obj = el as? JsonObject ?: continue
             val name = obj.str("kcmc").ifBlank { obj.str("课程名称") }.trim()
             val credit = obj.str("xf").ifBlank { obj.str("学分") }.toDoubleOrNull()
             val scoreText = obj.str("cj").ifBlank { obj.str("成绩") }.trim()
-            if (name.isBlank() || credit == null || scoreText.isBlank()) continue
+            if (name.isBlank() || credit == null || !credit.isFinite() || credit < 0 || scoreText.isBlank()) continue
 
+            if (scoreText.toDoubleOrNull()?.isFinite() == false) continue
             val numeric = CampusLogic.parseScoreNumeric(scoreText)
             val rawJd = obj.str("jd").ifBlank { obj.str("绩点") }.toDoubleOrNull()
+            if (rawJd != null && (!rawJd.isFinite() || rawJd < 0)) continue
             val computedJd = rawJd ?: CampusLogic.computeGradePoint(scoreText, numeric, GpaScale.SIT_4_0)
             val xnm = obj.str("xnm")
             val xqmmc = obj.str("xqmmc").trim()
@@ -516,7 +575,7 @@ object SitPortalParser {
             val examType = obj.str("ksxz").ifBlank { obj.str("考试性质") }.ifBlank { "正常考试" }.trim()
             val binary = CampusLogic.isBinaryPassGrade(scoreText)
 
-            result += GradeEntity(
+            val grade = GradeEntity(
                 id = UUID.randomUUID().toString(),
                 name = name,
                 credit = credit,
@@ -529,16 +588,41 @@ object SitPortalParser {
                 includedInGpa = !binary,
                 source = "jwxt"
             )
+            val code = obj.zhengfangCourseCode().ifBlank { obj.str("课程代码").trim() }
+            if (code.isNotBlank()) {
+                val key = CampusLogic.portalGradeKey(grade)
+                if (codes.getOrPut(key) { code } != code) ambiguous += key
+            }
+            result += grade
+        }
+        if (ambiguous.isNotEmpty()) {
+            val before = result.size
+            result.removeAll { CampusLogic.portalGradeKey(it) in ambiguous }
+            omissions.conflictingGrades = before - result.size
+            require(result.isNotEmpty()) { "同名成绩对应不同课程代码，未写入，请核对教务原表" }
         }
         require(result.isNotEmpty()) { "未解析到有效的成绩记录" }
-        result
+        return result
+    }
+
+    internal fun roomIdentity(raw: String?): List<String> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val params = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return emptyList()
+        return listOf("elcsysid", "areaid", "buildid", "roomid").map { params.str(it).trim() }
     }
 
     /** Parses aggregated JSON produced by [SitJsScripts.fetchEcardDataAsync] into balance and deduplicated bills. */
     fun parseEcardSyncJson(rawJson: String): Result<ParsedEcardSync> = runCatching {
         val root = json.parseToJsonElement(rawJson) as? JsonObject ?: error("电子校园卡返回格式异常")
-        val accountObj = unwrapEcardPayload(root["account"])
-        val retcode = (root["account"] as? JsonObject)?.str("retcode").orEmpty()
+        // Some failed account responses carry a stale data object. Its owner cannot authorize a switch.
+        val account = (root["account"] as? JsonObject)?.takeIf { envelope ->
+            when {
+                "retcode" in envelope -> envelope.str("retcode").trim() == "0"
+                "code" in envelope -> envelope.str("code").trim() in setOf("0", "200")
+                else -> true // Legacy responses have no status field.
+            }
+        }
+        val accountObj = unwrapEcardPayload(account)
 
         val apiBalanceYuan = accountObj?.get("balance")?.let { el ->
             val rawStr = (el as? JsonPrimitive)?.contentOrNull?.trim()
@@ -550,8 +634,13 @@ object SitPortalParser {
             }
         }
         val domObj = root["dom"] as? JsonObject
-        val domBalanceYuan = domObj?.str("domBalanceText")?.let(::parseEcardDisplayNumber)
-        val balanceYuan = apiBalanceYuan?.takeIf { retcode.isBlank() || retcode == "0" } ?: domBalanceYuan
+        // The bridge reads the page before fetching accountinfo. A matching session can
+        // authorize other sections, but cannot establish the freshness of that snapshot.
+        val legacyPageOnly = account == null && "sections" !in root &&
+            "authToken" !in root && "fallbackToken" !in root
+        val balanceYuan = apiBalanceYuan ?: if (legacyPageOnly) {
+            domObj?.str("domBalanceText")?.let(::parseEcardDisplayNumber)
+        } else null
 
         val studentId = accountObj?.str("stuempno")?.trim()?.ifBlank { null }
         val username = accountObj?.str("username")?.trim()?.ifBlank { null }
@@ -562,23 +651,28 @@ object SitPortalParser {
         }
         val billsById = linkedMapOf<String, CardRecordEntity>()
         fun readBills(billContainerKey: String, section: String): EcardFetchStatus {
+            val status = reported(section)
+            if (status == EcardFetchStatus.FAILED || status == EcardFetchStatus.SKIPPED) return status
             val listArray = ecardBillRows(root[billContainerKey]) ?: return EcardFetchStatus.FAILED
-            var allRecognized = true
+            var recognized = 0
             for (el in listArray) {
                 val item = el as? JsonObject
                 val rawAmount = item?.str("amount")?.toDoubleOrNull()?.takeIf { it.isFinite() }
                 val rawTime = item?.str("paytime")?.ifBlank { item.str("transtime") }.orEmpty()
                 val occurredAt = normalizeEcardDateTime(rawTime)
-                if (item == null || rawAmount == null || occurredAt == null) {
-                    allRecognized = false
-                    continue
-                }
+                if (item == null || rawAmount == null || occurredAt == null) continue
+                recognized++
                 val amount = round2(abs(rawAmount))
                 if (amount == 0.0) continue
                 val record = parseEcardBillItem(item, amount, occurredAt)
                 billsById.putIfAbsent(record.id, record)
             }
-            return if (allRecognized) reported(section) ?: EcardFetchStatus.PARTIAL else EcardFetchStatus.PARTIAL
+            return when {
+                listArray.isEmpty() && status == EcardFetchStatus.COMPLETE -> EcardFetchStatus.COMPLETE
+                recognized == 0 -> EcardFetchStatus.FAILED
+                recognized < listArray.size -> EcardFetchStatus.PARTIAL
+                else -> status ?: EcardFetchStatus.PARTIAL
+            }
         }
         val currentBills = readBills("billsCurrent", "currentBills")
         val previousBills = readBills("billsPrev", "previousBills")
@@ -589,7 +683,12 @@ object SitPortalParser {
         })
         val apiKwh = elecPayload?.str("restElecDegree")?.let(::parseEcardDisplayNumber)
         val domKwh = domObj?.str("domElecDegree")?.let(::parseEcardDisplayNumber)
-        val electricityKwh = apiKwh ?: domKwh
+        // The DOM snapshot predates the network request. Never promote it over an explicit failure.
+        val electricityKwh = when (reported("electricity")) {
+            EcardFetchStatus.FAILED, EcardFetchStatus.SKIPPED, EcardFetchStatus.PARTIAL -> null
+            EcardFetchStatus.COMPLETE -> apiKwh
+            null -> if ("elecRoom" in root) apiKwh else domKwh
+        }
         val roomLabel = listOf(
             root.str("boundRoomName"),
             domObj?.str("domRoomName").orEmpty(),
@@ -597,8 +696,11 @@ object SitPortalParser {
                 .filter { it.isNotBlank() }.joinToString("")
         ).firstOrNull { it.isNotBlank() }
 
-        val authToken = root.str("authToken").trim().ifBlank { null }
-            ?.takeIf { retcode !in setOf("401", "403") }
+        val authToken = if (root["account"] == kotlinx.serialization.json.JsonNull) {
+            root.str("fallbackToken").trim().ifBlank { null }
+        } else {
+            root.str("authToken").trim().takeIf { account != null && it.isNotBlank() }
+        }
         val boundRoomParamsJson = (root["boundRoomParams"] as? JsonObject)?.toString()
         val records = billsById.values.sortedByDescending { it.occurredAt }
         require(balanceYuan != null || records.isNotEmpty() || electricityKwh != null ||
@@ -614,6 +716,9 @@ object SitPortalParser {
             electricityRemainingKwh = electricityKwh,
             authToken = authToken,
             boundRoomParamsJson = boundRoomParamsJson,
+            // Only the electricity page supplies these visible form fields. A cached room alone is not proof.
+            visibleRoomMatches = studentId != null && !roomLabel.isNullOrBlank() &&
+                domObj?.str("domRoomName")?.trim() == roomLabel.trim() && apiKwh != null && apiKwh == domKwh,
             sections = EcardSyncSections(
                 currentBills,
                 previousBills,
@@ -845,6 +950,7 @@ object SitPortalParser {
         val scheduledMatches = matchPortalCourses(parsed.courses, existingScheduled, parsed.sessions, existingSessions)
         val added = mutableListOf<CourseEntity>()
         val updated = mutableListOf<CourseEntity>()
+        val changes = mutableListOf<PortalCourseChange>()
         val unchanged = mutableListOf<CourseEntity>()
         fun sameCourseInfo(incoming: CourseEntity, existing: CourseEntity): Boolean =
             incoming.courseCode.ifBlank { existing.courseCode } == existing.courseCode &&
@@ -865,6 +971,11 @@ object SitPortalParser {
                     unchanged += matched
                 } else {
                     updated += incoming
+                    changes += PortalCourseChange(
+                        matched, incoming,
+                        existingSessionsByCourse[matched.id].orEmpty(),
+                        parsedSessionsByCourse[incoming.id].orEmpty()
+                    )
                 }
             }
         }
@@ -889,6 +1000,7 @@ object SitPortalParser {
                         unchanged += matched
                     } else {
                         updated += incoming
+                        changes += PortalCourseChange(matched, incoming)
                     }
                 }
             }
@@ -898,7 +1010,8 @@ object SitPortalParser {
             addedCourses = added,
             updatedCourses = updated,
             unchangedCourses = unchanged,
-            removedScheduledCourses = removedScheduled
+            removedScheduledCourses = removedScheduled,
+            changes = changes
         )
     }
 
@@ -1095,6 +1208,7 @@ object SitPortalParser {
     private const val SECOND_CLASS_WHITESPACE = """[\t-\r \u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]"""
     private val secondClassZeroWidth = Regex("[\u200B-\u200D\uFEFF]")
     private val secondClassStudentId = Regex("[0-9]{8,12}")
+    internal fun isSecondClassStudentId(value: String) = secondClassStudentId.matches(value)
     private val secondClassIdOnly = Regex("""[（(]?([0-9]{8,12})[）)]?""")
     private val secondClassLabeledId =
         Regex("""(?:^|$SECOND_CLASS_WHITESPACE|[，,;；|])学号$SECOND_CLASS_WHITESPACE*[:：]?$SECOND_CLASS_WHITESPACE*([0-9]{8,12})(?![0-9])""")
@@ -1164,6 +1278,7 @@ object SitPortalParser {
         if ((root["timedOut"] as? JsonPrimitive)?.booleanOrNull == true) {
             error("学工汇总页加载超时，请重试")
         }
+        require(root.str("status").trim() in setOf("", "COMPLETE")) { "学工汇总页未完整加载，请重试" }
         val routePath = root.str("routePath").trim().trimEnd('/')
         if (routePath.isNotBlank() && routePath != "/dektxf/xfqktj" && !routePath.startsWith("/dektxf/xfqktj/")) {
             error("当前页面不是「第二课堂学分情况」汇总页")
@@ -1257,6 +1372,13 @@ object SitPortalParser {
     ): String =
         "xg_rec_${stableHash("$title|${category.name}|$subCategory|$creditsScaled|$createdAt|$schoolYear|$semester")}"
 
+    private fun JsonObject.secondClassListStatus(): SecondClassSyncStatus {
+        val raw = str("status").trim()
+        if (raw.isEmpty()) return SecondClassSyncStatus.COMPLETE
+        return SecondClassSyncStatus.entries.firstOrNull { it.name == raw && it != SecondClassSyncStatus.FAILED }
+            ?: error("二课列表状态异常，请重新同步")
+    }
+
     /** Parses certified second-class records from `https://xg.sit.edu.cn/apply-manage/xsrd`. */
     fun parseSecondClassRecordsJson(rawJson: String): Result<ParsedSecondClassRecords> = runCatching {
         val root = json.parseToJsonElement(rawJson) as? JsonObject
@@ -1269,8 +1391,7 @@ object SitPortalParser {
             error("当前页面不是「第二课堂认定明细」页")
         }
         val arr = root["items"] as? JsonArray ?: error("未找到认定明细列表")
-        val reportedStatus = SecondClassSyncStatus.entries.firstOrNull { it.name == root.str("status") }
-            ?: SecondClassSyncStatus.COMPLETE
+        val reportedStatus = root.secondClassListStatus()
         val reportedTotal = root.str("reportedTotal").toIntOrNull()
         val studentId = root.str("studentId").trim()
 
@@ -1340,8 +1461,8 @@ object SitPortalParser {
                 reportedTotal = reportedTotal ?: 0
             )
         }
-        val finalStatus = if (reportedStatus == SecondClassSyncStatus.PARTIAL ||
-            (reportedTotal != null && dedup.size < reportedTotal)
+        val finalStatus = if (reportedStatus != SecondClassSyncStatus.COMPLETE || dedup.size != arr.size ||
+            (reportedTotal != null && dedup.size != reportedTotal)
         ) {
             SecondClassSyncStatus.PARTIAL
         } else {
@@ -1367,8 +1488,7 @@ object SitPortalParser {
             error("当前页面不是「报名结果查询」页")
         }
         val arr = root["items"] as? JsonArray ?: error("未找到报名活动列表")
-        val reportedStatus = SecondClassSyncStatus.entries.firstOrNull { it.name == root.str("status") }
-            ?: SecondClassSyncStatus.COMPLETE
+        val reportedStatus = root.secondClassListStatus()
         val studentId = root.str("studentId").trim()
 
         val dedup = linkedMapOf<String, CampusActivityEntity>()
@@ -1426,13 +1546,13 @@ object SitPortalParser {
                 error("未能识别已报名活动条目，请刷新后重试")
             }
             return@runCatching ParsedAppliedActivities(
-                status = SecondClassSyncStatus.EMPTY,
+                status = if (reportedStatus == SecondClassSyncStatus.PARTIAL) reportedStatus else SecondClassSyncStatus.EMPTY,
                 studentId = studentId,
                 activities = emptyList(),
                 detailMatchedCount = 0
             )
         }
-        val finalStatus = if (reportedStatus == SecondClassSyncStatus.PARTIAL) {
+        val finalStatus = if (reportedStatus != SecondClassSyncStatus.COMPLETE || dedup.size != arr.size) {
             SecondClassSyncStatus.PARTIAL
         } else {
             SecondClassSyncStatus.COMPLETE
@@ -1475,6 +1595,18 @@ object SitPortalParser {
             )
         } ?: SectionSyncOutcome(SecondClassSyncStatus.FAILED, errorMessage = "未能加载报名活动")
 
+        // A failed section loses its parsed data, but its account still constrains the whole reply.
+        // The repository also checks all successfully parsed owners before writing.
+        if (summaryOutcome.data == null || recordsOutcome.data == null || activitiesOutcome.data == null) {
+            val owners = listOfNotNull(
+                studentId, summaryOutcome.data?.ownerStudentId,
+                (root["summary"] as? JsonObject)?.str("studentId"),
+                (root["records"] as? JsonObject)?.str("studentId"),
+                (root["activities"] as? JsonObject)?.str("studentId")
+            ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            require(owners.size <= 1) { "本次二课数据包含不同学号，已停止同步，请确认登录账号后重试" }
+        }
+
         require(
             summaryOutcome.status != SecondClassSyncStatus.FAILED ||
                 recordsOutcome.status != SecondClassSyncStatus.FAILED ||
@@ -1499,11 +1631,53 @@ object SitPortalParser {
         )
     }
 
+    private fun <T> readJwxtList(
+        source: Result<String>,
+        label: String,
+        capturePendingExams: Boolean = false,
+        parse: (JsonArray, JwxtOmissions) -> List<T>
+    ): JwxtRead<T> {
+        val raw = source.getOrElse { return JwxtRead(Result.failure(it), JwxtReadStats()) }
+        val root = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+            ?: return JwxtRead(Result.failure(IllegalArgumentException("${label}返回格式异常")), JwxtReadStats())
+        val obj = root as? JsonObject
+        val items = runCatching { extractItemsArray(root) }.getOrElse { return JwxtRead(Result.failure(it), JwxtReadStats()) }
+        val size = items.size
+        val received = maxOf(size, obj?.str("kejianReceived")?.toIntOrNull() ?: 0)
+        val fromDom = obj?.str("kejianDom") == "true"
+        val partial = fromDom || (obj != null && hasMoreZhengfangPages(obj, size))
+        val omissions = JwxtOmissions()
+        val result = when {
+            size == 0 && partial -> Result.failure(IllegalStateException("${label}数据未完整返回（接口存在后续页），请重试"))
+            size == 0 && obj != null -> Result.success(emptyList())
+            else -> runCatching { parse(items, omissions) }
+        }
+        val stats = JwxtReadStats(received, result.getOrNull()?.size ?: 0, partial, fromDom,
+            pendingExams = omissions.pendingTitles.size, repeatedRows = if (fromDom) 0 else received - size,
+            conflictingGrades = omissions.conflictingGrades)
+        val pendingSnapshot = if (capturePendingExams && result.isSuccess && !partial && stats.skipped == 0) {
+            omissions.pendingTitles.toList()
+        } else null
+        val unconfirmed = if (capturePendingExams && pendingSnapshot == null && result.isSuccess) {
+            omissions.pendingTitles.distinct()
+        } else emptyList()
+        return JwxtRead(result, stats, omissions.examDiagnostics?.summary().orEmpty(), pendingSnapshot, unconfirmed)
+    }
+
+    internal fun readExams(source: Result<String>, courses: List<CourseEntity>, localTimes: LocalExamTimes? = null) =
+        readJwxtList(source, "考试", capturePendingExams = true) { rows, omissions ->
+            parseExamRows(rows, courses, omissions, localTimes)
+        }
+
+    internal fun readGrades(source: Result<String>) =
+        readJwxtList(source, "成绩", parse = ::parseGradeRows)
+
     /** Parses the combined JSON payload from [SitJsScripts.fetchJwxtAllAsync]. */
     fun parseJwxtAllJson(
         rawJson: String,
         settings: SemesterSettings,
-        existingCourses: List<CourseEntity>
+        existingCourses: List<CourseEntity>,
+        localTimes: LocalExamTimes? = null
     ): Result<ParsedJwxtAll> = runCatching {
         val root = json.parseToJsonElement(rawJson) as? JsonObject
             ?: error("教务一键同步返回格式异常")
@@ -1521,40 +1695,16 @@ object SitPortalParser {
             onSuccess = { parseZhengfangScheduleJson(it, settings) },
             onFailure = { Result.failure(it) }
         )
-        var examsPartial = false
-        val examsResult = unwrapSection("exams", "未能获取考试数据").fold(
-            onSuccess = { raw ->
-                val partial = hasMoreZhengfangPages(raw)
-                val res = when {
-                    isExplicitEmptyItems(raw) -> Result.success(emptyList())
-                    partial && isRawItemArrayEmpty(raw) -> Result.failure(IllegalStateException("考试数据未完整返回（接口存在后续页），请重试"))
-                    else -> parseZhengfangExamsJson(raw, existingCourses)
-                }
-                res.getOrNull()?.let { examsPartial = hasMoreZhengfangPages(raw, it.size) }
-                res
-            },
-            onFailure = { Result.failure(it) }
-        )
-        var gradesPartial = false
-        val gradesResult = unwrapSection("grades", "未能获取成绩数据").fold(
-            onSuccess = { raw ->
-                val partial = hasMoreZhengfangPages(raw)
-                val res = when {
-                    isExplicitEmptyItems(raw) -> Result.success(emptyList())
-                    partial && isRawItemArrayEmpty(raw) -> Result.failure(IllegalStateException("成绩数据未完整返回（接口存在后续页），请重试"))
-                    else -> parseZhengfangGradesJson(raw)
-                }
-                res.getOrNull()?.let { gradesPartial = hasMoreZhengfangPages(raw, it.size) }
-                res
-            },
-            onFailure = { Result.failure(it) }
-        )
+        val exams = readExams(unwrapSection("exams", "未能获取考试数据"), existingCourses, localTimes)
+        val grades = readGrades(unwrapSection("grades", "未能获取成绩数据"))
+        val examsResult = exams.result
+        val gradesResult = grades.result
 
         require(scheduleResult.isSuccess || examsResult.isSuccess || gradesResult.isSuccess) {
             val errs = listOfNotNull(
-                scheduleResult.exceptionOrNull()?.message,
-                examsResult.exceptionOrNull()?.message,
-                gradesResult.exceptionOrNull()?.message
+                scheduleResult.exceptionOrNull()?.message?.takeIf { "schedule" in root },
+                examsResult.exceptionOrNull()?.message?.takeIf { "exams" in root },
+                gradesResult.exceptionOrNull()?.message?.takeIf { "grades" in root }
             ).distinct()
             if (errs.isNotEmpty() && errs.all { it.contains("超时") }) {
                 "正方教务加载超时，请确认校园网或 EasyConnect 后重试"
@@ -1568,8 +1718,13 @@ object SitPortalParser {
             schedule = scheduleResult,
             exams = examsResult,
             grades = gradesResult,
-            examsPartial = examsPartial,
-            gradesPartial = gradesPartial
+            examsPartial = exams.stats.incomplete || exams.stats.skipped > 0,
+            gradesPartial = grades.stats.incomplete || grades.stats.skipped > 0,
+            examStats = exams.stats,
+            gradeStats = grades.stats,
+            examDiagnostic = exams.examDiagnostic,
+            pendingExamSnapshot = exams.pendingExamSnapshot,
+            unconfirmedPendingExams = exams.unconfirmedPendingExams
         )
     }
 
@@ -1632,15 +1787,23 @@ object SitPortalParser {
     internal fun hasMoreZhengfangPages(raw: String, fallbackCount: Int = 0): Boolean {
         val el = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return false
         val obj = el as? JsonObject ?: return false
+        return hasMoreZhengfangPages(obj, fallbackCount)
+    }
+
+    private fun hasMoreZhengfangPages(obj: JsonObject, fallbackCount: Int): Boolean {
         if ((obj["kejianPartial"] as? JsonPrimitive)?.booleanOrNull == true) return true
         val rawItemCount = (obj["items"] as? JsonArray)?.size
             ?: (obj["data"] as? JsonArray)?.size
             ?: fallbackCount
-        val totalResult = listOf("totalResult", "totalCount", "total")
-            .firstNotNullOfOrNull { key -> obj.str(key).toIntOrNull()?.takeIf { it > 0 } }
-        if (totalResult != null && totalResult > rawItemCount) return true
-        val totalPage = obj.str("totalPage").toIntOrNull()?.takeIf { it > 0 }
-        val currentPage = obj.str("currentPage").toIntOrNull()?.takeIf { it > 0 } ?: 1
+        fun positive(key: String) = obj.str(key).trim().toIntOrNull()?.takeIf { it > 0 }
+        val totalPage = positive("totalPage")
+        val currentPage = positive("currentPage") ?: 1
+        // Mirror fetchPagedJwxt. The jqGrid alias total may describe pages instead of rows.
+        val result = positive("totalResult")
+        val count = positive("totalCount")
+        if (result != null && count != null && count > result && count != totalPage) return true
+        val expected = result ?: count ?: positive("total")?.takeUnless { it == totalPage }
+        if (expected != null && expected != rawItemCount) return true
         return totalPage != null && totalPage > currentPage
     }
 

@@ -1,6 +1,10 @@
 package com.zeder11.kejian.ui
 
 import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.Window
+import java.util.WeakHashMap
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.view.WindowManager
@@ -124,21 +128,9 @@ fun PaymentCodeDialog(
 
     val brighten = !setupMode
     DisposableEffect(context, brighten) {
-        val window = (context as? Activity)?.window
-        val original = window?.attributes?.screenBrightness ?: -1f
-        val wasSecure = ((window?.attributes?.flags ?: 0) and WindowManager.LayoutParams.FLAG_SECURE) != 0
-        if (window != null && brighten) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            window.attributes = window.attributes.apply { screenBrightness = 0.92f }
-        }
-        onDispose {
-            if (window != null && brighten) {
-                window.attributes = window.attributes.apply { screenBrightness = original }
-                if (!wasSecure) {
-                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-            }
-        }
+        val guard = paymentWindowFor(context.paymentHostWindow())
+        if (brighten) guard.protect()
+        onDispose { guard.restore() }
     }
 
     val latestSetupMode by rememberUpdatedState(setupMode)
@@ -313,17 +305,9 @@ fun PaymentCodeDialog(
     Dialog(onDismissRequest = onDismiss) {
         val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
         DisposableEffect(dialogWindow) {
-            val origBrightness = dialogWindow?.attributes?.screenBrightness ?: -1f
-            if (dialogWindow != null) {
-                dialogWindow.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                dialogWindow.attributes = dialogWindow.attributes.apply { screenBrightness = 0.92f }
-            }
-            onDispose {
-                if (dialogWindow != null) {
-                    dialogWindow.attributes = dialogWindow.attributes.apply { screenBrightness = origBrightness }
-                    dialogWindow.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                }
-            }
+            val guard = paymentWindowFor(dialogWindow)
+            guard.protect()
+            onDispose { guard.restore() }
         }
         Surface(
             shape = RoundedCornerShape(20.dp),
@@ -536,4 +520,31 @@ private fun encodeQr(content: String, sizePx: Int = 720): Bitmap {
         }
     }
     return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.ARGB_8888)
+}
+
+// Main-thread only. The shared value has no reference back to its window or activity.
+private val paymentWindows = WeakHashMap<Window, PaymentWindowState>()
+
+internal tailrec fun Context.paymentHostWindow(): Window? = when (this) {
+    is Activity -> window
+    is ContextWrapper -> if (baseContext !== this) baseContext.paymentHostWindow() else null
+    else -> null
+}
+
+internal fun paymentWindowFor(window: Window?): PortalPaymentWindow {
+    val secureFlag = WindowManager.LayoutParams.FLAG_SECURE
+    val shared = if (window == null) PaymentWindowState() else paymentWindows.getOrPut(window) { PaymentWindowState() }
+    return PortalPaymentWindow(
+        capture = {
+            (((window?.attributes?.flags ?: 0) and secureFlag) != 0) to (window?.attributes?.screenBrightness ?: -1f)
+        },
+        shared = shared,
+        apply = { secure, brightness ->
+            if (window != null) {
+                if (secure) window.addFlags(secureFlag)
+                window.attributes = window.attributes.apply { screenBrightness = brightness }
+                if (!secure) window.clearFlags(secureFlag)
+            }
+        }
+    )
 }

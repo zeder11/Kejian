@@ -12,10 +12,48 @@ import com.zeder11.kejian.widget.KeJianWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
+
+/** A late pre-event alarm must describe the actual time left at delivery. */
+internal fun deliveredReminderTitle(
+    kind: String, stage: String?, name: String, configuredMinutes: Int,
+    startMillis: Long?, endMillis: Long?, postedAt: Long, zone: ZoneId = ZoneId.systemDefault()
+): String? {
+    if (kind == ReminderScheduler.KIND_ACTIVITY && stage == CampusActivityReminderStage.POST_EVALUATE.name) {
+        return "二课活动评价提醒 · $name"
+    }
+    if (endMillis != null && postedAt >= endMillis) return null
+    if (startMillis != null && postedAt >= startMillis) {
+        return when (kind) {
+            ReminderScheduler.KIND_EXAM -> "考试已开始 · $name"
+            ReminderScheduler.KIND_ACTIVITY -> "活动已开始 · $name"
+            else -> "课程已开始 · $name"
+        }
+    }
+    if (kind == ReminderScheduler.KIND_EXAM && stage == ExamReminderStage.DAY_BEFORE.name) {
+        if (startMillis == null) return "明天有考试 · $name"
+        val today = Instant.ofEpochMilli(postedAt).atZone(zone).toLocalDate()
+        return when (Instant.ofEpochMilli(startMillis).atZone(zone).toLocalDate()) {
+            today -> "今天有考试 · $name"
+            today.plusDays(1) -> "明天有考试 · $name"
+            else -> "考试提醒 · $name"
+        }
+    }
+    // Older pending intents can lack timestamps. Keep their original lead as a fallback.
+    val minutes = if (startMillis == null) configuredMinutes.toLong() else {
+        val remaining = startMillis - postedAt
+        if (remaining < 60_000L) 0L else (remaining - 1L) / 60_000L + 1L
+    }
+    return when (kind) {
+        ReminderScheduler.KIND_EXAM -> if (minutes > 0) "$minutes 分钟后考试 · $name" else "即将考试 · $name"
+        ReminderScheduler.KIND_ACTIVITY -> if (minutes > 0) "$minutes 分钟后活动 · $name" else "活动即将开始 · $name"
+        else -> if (minutes > 0) "$minutes 分钟后上课 · $name" else "即将上课 · $name"
+    }
+}
 
 class ReminderReceiver : BroadcastReceiver() {
     private inline fun runIsolated(block: () -> Unit) {
@@ -64,7 +102,7 @@ class ReminderReceiver : BroadcastReceiver() {
             val pending = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    runIsolated { ReminderScheduler.sync(context, LocalDateTime.now()) }
+                    runIsolated { ReminderScheduler.sync(context) }
                     runIsolated { KeJianWidgetProvider.updateAll(context) }
                 } finally {
                     pending.finish()
@@ -77,8 +115,10 @@ class ReminderReceiver : BroadcastReceiver() {
             val pending = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    runIsolated { KeJianWidgetProvider.updateAll(context) }
-                    runIsolated { ReminderScheduler.syncWidgetBoundary(context, LocalDateTime.now().plusSeconds(2)) }
+                    ReminderScheduler.refreshWidgetsAndRearm(
+                        refresh = { runIsolated { KeJianWidgetProvider.updateAll(context) } },
+                        rearm = { runIsolated { ReminderScheduler.syncWidgetBoundary(context, it) } }
+                    )
                 } finally {
                     pending.finish()
                 }
@@ -93,7 +133,7 @@ class ReminderReceiver : BroadcastReceiver() {
                     if (kind == ReminderScheduler.KIND_ONGOING_END) {
                         runIsolated { NotificationManagerCompat.from(context).cancel(ReminderScheduler.ONGOING_CLASS_NOTIFICATION_ID) }
                     }
-                    runIsolated { ReminderScheduler.sync(context, LocalDateTime.now()) }
+                    runIsolated { ReminderScheduler.sync(context) }
                     runIsolated { KeJianWidgetProvider.updateAll(context) }
                 } finally {
                     pending.finish()
@@ -106,6 +146,8 @@ class ReminderReceiver : BroadcastReceiver() {
             val pending = goAsync()
             CoroutineScope(Dispatchers.IO).launch {
                 try {
+                    // Digest candidates are strictly future. Advancing the clock can skip other alarms.
+                    val receivedAt = LocalDateTime.now()
                     runIsolated {
                         val app = context.applicationContext as KeJianApplication
                         val semester = app.repository.currentSettings()
@@ -132,7 +174,7 @@ class ReminderReceiver : BroadcastReceiver() {
                             )
                         }
                     }
-                    runIsolated { ReminderScheduler.sync(context, LocalDateTime.now().plusSeconds(2)) }
+                    runIsolated { ReminderScheduler.sync(context, widgetAt = receivedAt) }
                 } finally {
                     pending.finish()
                 }
@@ -141,7 +183,10 @@ class ReminderReceiver : BroadcastReceiver() {
         }
 
         val startMillis = intent.getLongExtra(ReminderScheduler.EXTRA_COURSE_START_MILLIS, 0L).takeIf { it > 0L }
-        val title: String
+        val endMillis = intent.getLongExtra(ReminderScheduler.EXTRA_COURSE_END_MILLIS, 0L).takeIf { it > 0L }
+        val name: String
+        val stageName: String?
+        val minutesBefore: Int
         val body: String
         val shortTitle: String
         val detailText: String
@@ -149,50 +194,43 @@ class ReminderReceiver : BroadcastReceiver() {
         val isClass = kind == ReminderScheduler.KIND_CLASS
 
         if (kind == ReminderScheduler.KIND_EXAM) {
-            val examTitle = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_TITLE) ?: return
+            name = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_TITLE) ?: return
             val time = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_TIME).orEmpty()
             val location = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_LOCATION).orEmpty()
             val note = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_NOTE).orEmpty()
-            val stageName = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_STAGE).orEmpty()
-            val minutesBefore = intent.getIntExtra(ReminderScheduler.EXTRA_MINUTES_BEFORE, 60)
+            stageName = intent.getStringExtra(ReminderScheduler.EXTRA_EXAM_STAGE)
+            minutesBefore = intent.getIntExtra(ReminderScheduler.EXTRA_MINUTES_BEFORE, 60)
             channelId = ReminderScheduler.EXAM_CHANNEL_ID
-            title = if (stageName == ExamReminderStage.DAY_BEFORE.name) {
-                "明天有考试 · $examTitle"
-            } else {
-                if (minutesBefore > 0) "$minutesBefore 分钟后考试 · $examTitle" else "即将考试 · $examTitle"
-            }
             body = listOf(time, location.ifBlank { "考场待填写" }, note)
                 .filter { it.isNotBlank() }
                 .joinToString(" · ")
-            shortTitle = examTitle
+            shortTitle = name
             detailText = listOf(time, location).filter { it.isNotBlank() }.joinToString(" · ")
         } else if (kind == ReminderScheduler.KIND_ACTIVITY) {
-            val actTitle = intent.getStringExtra(ReminderScheduler.EXTRA_ACTIVITY_TITLE) ?: return
+            name = intent.getStringExtra(ReminderScheduler.EXTRA_ACTIVITY_TITLE) ?: return
             val time = intent.getStringExtra(ReminderScheduler.EXTRA_ACTIVITY_TIME).orEmpty()
             val location = intent.getStringExtra(ReminderScheduler.EXTRA_ACTIVITY_LOCATION).orEmpty()
-            val stageName = intent.getStringExtra(ReminderScheduler.EXTRA_ACTIVITY_STAGE).orEmpty()
-            val minutesBefore = intent.getIntExtra(ReminderScheduler.EXTRA_MINUTES_BEFORE, 30)
+            stageName = intent.getStringExtra(ReminderScheduler.EXTRA_ACTIVITY_STAGE)
+            minutesBefore = intent.getIntExtra(ReminderScheduler.EXTRA_MINUTES_BEFORE, 30)
             channelId = ReminderScheduler.CAMPUS_ALERT_CHANNEL_ID
             if (stageName == CampusActivityReminderStage.POST_EVALUATE.name) {
-                title = "二课活动评价提醒 · $actTitle"
                 body = "活动已结束，记得去学工系统完成有效评价（+0.1 诚信积分）"
                 shortTitle = "活动评价"
-                detailText = actTitle
+                detailText = name
             } else {
-                title = if (minutesBefore > 0) "$minutesBefore 分钟后活动 · $actTitle" else "活动即将开始 · $actTitle"
                 body = listOf(time, location.ifBlank { "地点待填写" })
                     .filter { it.isNotBlank() }
                     .joinToString(" · ")
-                shortTitle = "${actTitle.take(4)}·活动"
+                shortTitle = "${name.take(4)}·活动"
                 detailText = listOf(location.ifBlank { "地点待填" }, time).joinToString(" · ")
             }
         } else {
-            val name = intent.getStringExtra(ReminderScheduler.EXTRA_COURSE_NAME) ?: return
+            name = intent.getStringExtra(ReminderScheduler.EXTRA_COURSE_NAME) ?: return
+            stageName = null
             val time = intent.getStringExtra(ReminderScheduler.EXTRA_COURSE_TIME).orEmpty()
             val location = intent.getStringExtra(ReminderScheduler.EXTRA_COURSE_LOCATION).orEmpty()
-            val minutesBefore = intent.getIntExtra(ReminderScheduler.EXTRA_MINUTES_BEFORE, 15)
+            minutesBefore = intent.getIntExtra(ReminderScheduler.EXTRA_MINUTES_BEFORE, 15)
             channelId = ReminderScheduler.PRE_CLASS_LIVE_CHANNEL_ID
-            title = if (minutesBefore > 0) "$minutesBefore 分钟后上课 · $name" else "即将上课 · $name"
             body = listOf(time, location.ifBlank { "地点待填写" })
                 .filter { it.isNotBlank() }
                 .joinToString(" · ")
@@ -205,6 +243,9 @@ class ReminderReceiver : BroadcastReceiver() {
             try {
                 runIsolated {
                     val postedAt = System.currentTimeMillis()
+                    val title = deliveredReminderTitle(
+                        kind, stageName, name, minutesBefore, startMillis, endMillis, postedAt
+                    ) ?: return@runIsolated
                     ReminderScheduler.postLiveClassNotification(
                         context = context,
                         title = title,
@@ -227,9 +268,11 @@ class ReminderReceiver : BroadcastReceiver() {
                         }
                     )
                 }
-                runIsolated { KeJianWidgetProvider.updateAll(context) }
                 // Only resync the 14-day alarm window when stale (>= 3 days) to avoid waking & re-registering 160+ alarms on every class.
-                runIsolated { ReminderScheduler.syncIfWindowStale(context, LocalDateTime.now()) }
+                ReminderScheduler.refreshWidgetsAndRearm(
+                    refresh = { runIsolated { KeJianWidgetProvider.updateAll(context) } },
+                    rearm = { runIsolated { ReminderScheduler.syncIfWindowStale(context, widgetAt = it) } }
+                )
             } finally {
                 pending.finish()
             }

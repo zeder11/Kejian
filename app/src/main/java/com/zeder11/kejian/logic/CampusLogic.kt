@@ -9,7 +9,10 @@ import com.zeder11.kejian.data.GpaScale
 import com.zeder11.kejian.data.GradeEntity
 import com.zeder11.kejian.sit.EcardFetchStatus
 import com.zeder11.kejian.sit.EcardSyncSections
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.time.Duration
+import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.Locale
 import kotlin.math.floor
@@ -158,6 +161,34 @@ object CampusLogic {
         )
     }
 
+    data class GpaTarget(val required: Double, val maximum: Double) {
+        val reachable get() = required <= maximum
+    }
+
+    /** Required weighted average for future credits. The displayed GPA is already rounded. */
+    fun gpaTarget(
+        grades: List<GradeEntity>, scale: GpaScale, semesterFilter: String,
+        futureCredits: Double, target: Double
+    ): GpaTarget? {
+        val maximum = when (scale) {
+            GpaScale.CUSTOM_STORED -> return null
+            GpaScale.LINEAR_5_0 -> 5.0
+            else -> 4.0
+        }
+        if (!futureCredits.isFinite() || futureCredits <= 0 || target !in 0.0..maximum) return null
+        val goal = BigDecimal.valueOf(target)
+        val future = BigDecimal.valueOf(futureCredits)
+        var needed = goal * future
+        for (grade in grades) {
+            if (!grade.includedInGpa || grade.credit <= 0 || !grade.credit.isFinite()) continue
+            if (semesterFilter.isNotBlank() && grade.semester != semesterFilter) continue
+            val point = computeGradePoint(grade.scoreText, grade.scoreNumeric, scale, grade.gradePoint)
+            needed += (goal - BigDecimal.valueOf(point)) * BigDecimal.valueOf(grade.credit)
+        }
+        val required = needed.max(BigDecimal.ZERO).divide(future, 2, RoundingMode.CEILING)
+        return GpaTarget(required.toDouble(), maximum)
+    }
+
     fun analyzeElectricity(
         readings: List<ElectricityReadingEntity>,
         profile: CampusProfile
@@ -270,10 +301,42 @@ object CampusLogic {
         val clearEcardSession: Boolean
     )
 
+    data class ExamChange(val before: ExamEntity, val after: ExamEntity, val possibleReschedule: Boolean = false)
+
+    data class PendingExamDisplay(
+        val pendingTitles: List<String> = emptyList(),
+        val reviewTitles: List<String> = emptyList()
+    )
+
+    /** The cache has titles only. A name collision is a warning, never evidence to cancel a sitting. */
+    fun pendingExamDisplay(
+        scheduled: List<ExamEntity>,
+        pendingTitles: List<String>,
+        now: LocalDateTime = LocalDateTime.now()
+    ): PendingExamDisplay {
+        if (pendingTitles.isEmpty()) return PendingExamDisplay()
+        val upcoming = ScheduleLogic.partitionExams(scheduled, now).first.mapTo(hashSetOf()) { it.title.trim() }
+        val (review, pending) = pendingTitles.partition { it.trim() in upcoming }
+        return PendingExamDisplay(pending, review)
+    }
+
     data class PortalExamMergeResult(
         val toUpsert: List<ExamEntity>,
         val addedCount: Int,
-        val updatedCount: Int
+        val updatedCount: Int,
+        val unchangedCount: Int = 0,
+        val changes: List<ExamChange> = emptyList(),
+        val pendingDisplay: PendingExamDisplay = PendingExamDisplay()
+    ) {
+        // Rows with the same sitting key were coalesced. Their page cannot replace a complete cache.
+        fun hasDuplicateRows(importedCount: Int) = importedCount > addedCount + updatedCount + unchangedCount
+    }
+
+    data class PortalGradeMergeResult(
+        val toUpsert: List<GradeEntity>,
+        val addedCount: Int,
+        val updatedCount: Int,
+        val unchangedCount: Int
     )
 
     internal fun resetEcardProfile(profile: CampusProfile, studentId: String): CampusProfile = profile.copy(
@@ -291,20 +354,41 @@ object CampusLogic {
         stored: CampusProfile,
         incoming: CampusProfile,
         sessionStudentId: String,
-        sessionRoomStudentId: String
+        sessionRoomStudentId: String,
+        original: CampusProfile? = null
     ): ManualCampusProfileResolution {
-        val cleanIncomingDorm = incoming.dormRoomLabel.trim()
-        val normalized = incoming.copy(
-            studentId = incoming.studentId.trim(),
-            dormRoomLabel = cleanIncomingDorm,
-            alipayTopUpUrl = incoming.alipayTopUpUrl.trim()
-        )
         val oldId = stored.studentId.trim()
+        // Only apply edits made in this dialog. Sync may have changed the balance, room or timestamps.
+        val edited = if (original == null) incoming else {
+            val changedId = original.studentId.trim() != incoming.studentId.trim()
+            require(oldId == original.studentId.trim() || (original.studentId.isBlank() && !changedId)) {
+                "校园卡账号已变更，请重新打开设置核对"
+            }
+            stored.copy(
+                studentId = if (changedId) incoming.studentId else stored.studentId,
+                dormRoomLabel = if (original.dormRoomLabel.trim() != incoming.dormRoomLabel.trim())
+                    incoming.dormRoomLabel else stored.dormRoomLabel,
+                pricePerKwh = if (incoming.pricePerKwh == formatDecimal(original.pricePerKwh).toDoubleOrNull())
+                    stored.pricePerKwh else incoming.pricePerKwh,
+                lowElectricityKwh = if (incoming.lowElectricityKwh == formatDecimal(original.lowElectricityKwh).toDoubleOrNull())
+                    stored.lowElectricityKwh else incoming.lowElectricityKwh,
+                lowElectricityAlertEnabled = if (incoming.lowElectricityAlertEnabled != original.lowElectricityAlertEnabled)
+                    incoming.lowElectricityAlertEnabled else stored.lowElectricityAlertEnabled,
+                alipayTopUpUrl = if (original.alipayTopUpUrl.trim() != incoming.alipayTopUpUrl.trim())
+                    incoming.alipayTopUpUrl else stored.alipayTopUpUrl
+            )
+        }
+        val cleanIncomingDorm = edited.dormRoomLabel.trim()
+        val normalized = edited.copy(
+            studentId = edited.studentId.trim(),
+            dormRoomLabel = cleanIncomingDorm,
+            alipayTopUpUrl = edited.alipayTopUpUrl.trim()
+        )
         val newId = normalized.studentId
         val sessionOwner = sessionStudentId.trim().ifBlank { sessionRoomStudentId.trim() }
-        val switchedNonBlank = newId.isNotBlank() &&
-            ((oldId.isNotBlank() && oldId != newId) || (sessionOwner.isNotBlank() && sessionOwner != newId))
-        val clearedExisting = newId.isBlank() && (oldId.isNotBlank() || sessionOwner.isNotBlank())
+        val switchedNonBlank = newId.isNotBlank() && newId != oldId &&
+            (oldId.isNotBlank() || (sessionOwner.isNotBlank() && sessionOwner != newId))
+        val clearedExisting = newId.isBlank() && oldId.isNotBlank()
         if (switchedNonBlank || clearedExisting) {
             val keptDorm = if (cleanIncomingDorm != stored.dormRoomLabel.trim()) cleanIncomingDorm else ""
             return ManualCampusProfileResolution(
@@ -319,6 +403,11 @@ object CampusLogic {
             clearEcardSession = false
         )
     }
+
+    internal fun appliedEcardSections(sections: EcardSyncSections, syncedKwh: Double?): EcardSyncSections =
+        if (sections.electricity == EcardFetchStatus.COMPLETE && syncedKwh == null) {
+            sections.copy(electricity = EcardFetchStatus.FAILED)
+        } else sections
 
     fun mergeEcardSyncProfile(
         current: CampusProfile,
@@ -355,15 +444,15 @@ object CampusLogic {
         val incompleteHint = if (sections != null) {
             val missing = buildList {
                 if (!balanceSynced) add("余额未更新")
-                when {
-                    sections.currentBills == EcardFetchStatus.FAILED && sections.previousBills == EcardFetchStatus.FAILED ->
-                        add("流水未更新")
-                    sections.currentBills == EcardFetchStatus.FAILED -> add("本月流水未更新")
-                    sections.currentBills == EcardFetchStatus.PARTIAL -> add("本月流水仅同步部分")
-                    sections.previousBills == EcardFetchStatus.FAILED -> add("上月流水未更新")
-                    sections.previousBills == EcardFetchStatus.PARTIAL -> add("上月流水仅同步部分")
+                if (sections.currentBills == EcardFetchStatus.FAILED && sections.previousBills == EcardFetchStatus.FAILED) {
+                    add("流水未更新")
+                } else {
+                    if (sections.currentBills == EcardFetchStatus.FAILED) add("本月流水未更新")
+                    if (sections.currentBills == EcardFetchStatus.PARTIAL) add("本月流水仅同步部分")
+                    if (sections.previousBills == EcardFetchStatus.FAILED) add("上月流水未更新")
+                    if (sections.previousBills == EcardFetchStatus.PARTIAL) add("上月流水仅同步部分")
                 }
-                if (sections.electricity == EcardFetchStatus.FAILED ||
+                if (appliedEcardSections(sections, syncedKwh).electricity == EcardFetchStatus.FAILED ||
                     (hasBoundRoomParams && sections.electricity == EcardFetchStatus.SKIPPED && !electricitySynced)
                 ) {
                     add("余电未更新")
@@ -398,23 +487,31 @@ object CampusLogic {
         return EcardProfileMergeResult(updatedProfile, accountSwitched)
     }
 
+    internal fun portalGradeKey(grade: GradeEntity) =
+        Triple(grade.name.trim(), grade.semester.trim(), grade.examType.trim().ifBlank { "正常考试" })
+
     fun mergePortalGrades(
         existing: List<GradeEntity>,
         imported: List<GradeEntity>
     ): List<GradeEntity> {
-        fun keyOf(grade: GradeEntity): String =
-            "${grade.name.trim()}|${grade.semester.trim()}|${grade.examType.trim().ifBlank { "正常考试" }}"
-
-        val dedupedIncoming = linkedMapOf<String, GradeEntity>()
+        val dedupedIncoming = linkedMapOf<Triple<String, String, String>, GradeEntity>()
         for (item in imported) {
-            dedupedIncoming[keyOf(item)] = item
+            dedupedIncoming[portalGradeKey(item)] = item
         }
-        val pool = existing.groupBy { keyOf(it) }
+        val pool = existing.groupBy(::portalGradeKey)
             .mapValues { ArrayDeque(it.value) }
         return dedupedIncoming.entries.map { (key, incoming) ->
             val prev = pool[key]?.removeFirstOrNull()
             if (prev != null) incoming.copy(id = prev.id, includedInGpa = prev.includedInGpa) else incoming
         }
+    }
+
+    fun planPortalGrades(existing: List<GradeEntity>, imported: List<GradeEntity>): PortalGradeMergeResult {
+        val old = existing.associateBy { it.id }
+        val merged = mergePortalGrades(existing, imported)
+        val changed = merged.filter { it != old[it.id] }
+        val added = changed.count { it.id !in old }
+        return PortalGradeMergeResult(changed, added, changed.size - added, merged.size - changed.size)
     }
 
     fun mergePortalExams(
@@ -441,6 +538,9 @@ object CampusLogic {
         }
         val existingByKey = existing.associateBy { keyOf(it) }
         val toUpsert = mutableListOf<ExamEntity>()
+        val changes = mutableListOf<ExamChange>()
+        val byTitle = existing.groupBy { it.title.trim() }
+        val incomingTitles = dedupedIncoming.values.groupingBy { it.title.trim() }.eachCount()
         var addedCount = 0
         var updatedCount = 0
         for ((key, incoming) in dedupedIncoming) {
@@ -448,15 +548,28 @@ object CampusLogic {
             if (prev == null) {
                 toUpsert += incoming
                 addedCount++
+                // A title alone cannot identify a sitting. Never overwrite a potential retake.
+                val title = incoming.title.trim()
+                val candidate = byTitle[title]?.singleOrNull()
+                if (incomingTitles[title] == 1 && candidate != null &&
+                    runCatching {
+                        val days = LocalDate.parse(candidate.date).toEpochDay() - LocalDate.parse(incoming.date).toEpochDay()
+                        days in -30L..30L
+                    }.getOrDefault(false)
+                ) {
+                    changes += ExamChange(candidate, incoming, possibleReschedule = true)
+                }
             } else {
                 val merged = prev.copy(
                     courseId = incoming.courseId ?: prev.courseId,
                     endTime = incoming.endTime.ifBlank { prev.endTime },
                     location = incoming.location.ifBlank { prev.location },
-                    note = incoming.note.ifBlank { prev.note }
+                    // Room has no note provenance. Only accept a strict extension that keeps all old text.
+                    note = if (prev.note.isBlank() || incoming.note.startsWith(prev.note + " · ")) incoming.note else prev.note
                 )
                 if (merged != prev) {
                     toUpsert += merged
+                    changes += ExamChange(prev, merged)
                     updatedCount++
                 }
             }
@@ -464,7 +577,9 @@ object CampusLogic {
         return PortalExamMergeResult(
             toUpsert = toUpsert,
             addedCount = addedCount,
-            updatedCount = updatedCount
+            updatedCount = updatedCount,
+            unchangedCount = dedupedIncoming.size - addedCount - updatedCount,
+            changes = changes
         )
     }
 

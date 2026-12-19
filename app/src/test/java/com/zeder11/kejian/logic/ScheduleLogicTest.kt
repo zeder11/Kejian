@@ -29,6 +29,24 @@ import java.time.LocalTime
 
 class ScheduleLogicTest {
     @Test
+    fun todayActivityPreviewPrioritizesOngoingAndUpcomingWithoutDroppingExpandedRows() {
+        val day = "2026-09-01"
+        val rows = (8..13).map { hour ->
+            CampusActivityEntity(id = hour.toString(), title = "合成活动", date = day,
+                startTime = "%02d:00".format(java.util.Locale.ROOT, hour),
+                endTime = "%02d:00".format(java.util.Locale.ROOT, hour + 1))
+        }
+        fun visible(time: String) = ScheduleLogic.todayActivityPreview(
+            rows, LocalDateTime.parse("${day}T$time")
+        ).map { it.id }
+        assertEquals(listOf("8", "9", "10"), visible("07:50"))
+        assertEquals(listOf("11", "12", "13"), visible("11:00"))
+        assertEquals(listOf("13"), visible("13:25"))
+        assertEquals(listOf("11", "12", "13"), visible("14:00"))
+        assertEquals(6, rows.size)
+    }
+
+    @Test
     fun examReminderFallbackKeepsTiedDayBeforeTriggersAndClampsLeadTime() {
         val now = LocalDateTime.parse("2026-11-18T12:00")
         val first = ExamEntity("e1", "测试考试一", date = "2026-12-20", startTime = "09:00", endTime = "11:00")

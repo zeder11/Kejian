@@ -19,7 +19,9 @@ object BackgroundImageStorage {
     private const val FILE_SUFFIX = ".jpg"
     private const val MAX_DIMENSION_PX = 1600
 
-    suspend fun importBackgroundImage(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun importBackgroundImage(
+        context: Context, uri: Uri, commit: suspend (String) -> Unit = {}
+    ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val bitmap = decodeScaledBitmap(context.contentResolver, uri, MAX_DIMENSION_PX)
                 ?: error("无法读取所选图片，请换一张图片重试")
@@ -39,6 +41,13 @@ object BackgroundImageStorage {
                 bitmap.recycle()
             }
 
+            // Keep the previous photo until its replacement is safely referenced by DataStore.
+            try {
+                commit(dest.absolutePath)
+            } catch (failure: Throwable) {
+                dest.delete()
+                throw failure
+            }
             context.filesDir.listFiles()?.forEach { f ->
                 if (f.name.startsWith(FILE_PREFIX) && f.name.endsWith(FILE_SUFFIX) && f.absolutePath != dest.absolutePath) {
                     runCatching { f.delete() }

@@ -25,10 +25,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -36,7 +40,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -44,17 +51,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.flowWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel as composeViewModel
 import com.zeder11.kejian.data.AppUpdateChecker
+import com.zeder11.kejian.logic.ScheduleLogic
 import com.zeder11.kejian.data.BackgroundImageStorage
 import com.zeder11.kejian.data.BackgroundScope
-import com.zeder11.kejian.data.CampusActivityEntity
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.CourseKind
 import com.zeder11.kejian.data.ExamEntity
 import com.zeder11.kejian.data.GradeEntity
 import com.zeder11.kejian.data.SessionEntity
 import com.zeder11.kejian.data.SitPortalUrls
-import com.zeder11.kejian.data.WeekType
 import com.zeder11.kejian.reminder.ReminderScheduler
 import com.zeder11.kejian.sit.EcardPaymentCodeClient
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +72,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
 
-private data class DetailRequest(
+internal data class DetailRequest(
     val course: CourseEntity,
     val session: SessionEntity?,
     val date: LocalDate?
@@ -78,14 +86,26 @@ fun AppRoot(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    val state by viewModel.state.collectAsState()
+    val state by remember(viewModel, lifecycleOwner) {
+        viewModel.state.flowWithLifecycle(lifecycleOwner.lifecycle, Lifecycle.State.STARTED)
+    }.collectAsState(initial = UiState())
+    val tabState = rememberSaveableStateHolder()
+    var tabReselect by remember { mutableIntStateOf(0) }
+    var campusEditing by remember { mutableStateOf(false) }
+    var jumpToExams by rememberSaveable { mutableStateOf(false) }
+    var examsFromToday by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = examsFromToday && state.selectedTab == 3) {
+        examsFromToday = false
+        jumpToExams = false
+        viewModel.selectTab(0)
+    }
     val updatesEnabled = AppUpdateChecker.isEnabledForBuild()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
+            if (event == Lifecycle.Event.ON_RESUME && !state.loading) {
                 scope.launch {
                     runCatching { ReminderScheduler.syncIfWindowStale(context) }
                 }
@@ -95,22 +115,14 @@ fun AppRoot(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     var snackbarJob by remember { mutableStateOf<Job?>(null) }
-    var editorVisible by remember { mutableStateOf(false) }
-    var editingCourse by remember { mutableStateOf<CourseEntity?>(null) }
-    var initialCourseKind by remember { mutableStateOf(CourseKind.SCHEDULED) }
-    var initialSlot by remember { mutableStateOf<SessionInput?>(null) }
-    var detailRequest by remember { mutableStateOf<DetailRequest?>(null) }
-    var overrideManagerVisible by remember { mutableStateOf(false) }
-    var overrideInitialDate by remember { mutableStateOf<LocalDate?>(null) }
-    var examEditorVisible by remember { mutableStateOf(false) }
-    var editingExam by remember { mutableStateOf<ExamEntity?>(null) }
+    val editors = composeViewModel<RootEditors>()
+    val editing = editors.active != null
+    val activeEditor = if (state.loading) null else editors.active
+
     var portalInitialUrl by remember { mutableStateOf<String?>(null) }
     var portalRecoveringEcard by remember { mutableStateOf(false) }
     var portalGuidedTask by remember { mutableStateOf<GuidedPortalTask?>(null) }
     var payCodeDialogVisible by remember { mutableStateOf(false) }
-    var gradeEditorVisible by remember { mutableStateOf(false) }
-    var editingGrade by remember { mutableStateOf<GradeEntity?>(null) }
-    var editingActivity by remember { mutableStateOf<CampusActivityEntity?>(null) }
 
     if (updatesEnabled) {
         LaunchedEffect(viewModel, lifecycleOwner) {
@@ -119,8 +131,11 @@ fun AppRoot(
         }
     }
 
-    LaunchedEffect(initialShortcutUrl) {
+    LaunchedEffect(initialShortcutUrl, campusEditing, editing) {
+        if (campusEditing || editing) return@LaunchedEffect
         if (!initialShortcutUrl.isNullOrBlank()) {
+            jumpToExams = false
+            examsFromToday = false
             when {
                 initialShortcutUrl == "shortcut://week" -> viewModel.openCurrentWeekTab()
                 initialShortcutUrl == "shortcut://today" -> viewModel.selectTab(0)
@@ -144,6 +159,18 @@ fun AppRoot(
             snackbar.showSnackbar(it)
         }
     }
+    suspend fun deleteEntry(draft: EditorDraft, success: String, remove: suspend () -> Unit): Result<Unit> =
+        editors.save(draft) {
+            try {
+                remove()
+                Result.success(Unit)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Result.failure(IllegalStateException("删除失败，请重试"))
+            }
+        }.onSuccess { message(success) }
+
     val openPortal: (String) -> Unit = { url ->
         portalRecoveringEcard = false
         portalGuidedTask = null
@@ -160,43 +187,27 @@ fun AppRoot(
         portalInitialUrl = SitPortalUrls.EPORTAL_HOME
     }
     val openGradeEditor: (GradeEntity?) -> Unit = { grade ->
-        editingGrade = grade
-        gradeEditorVisible = true
+        editors.open(GradeDraft(grade, state.campusProfile.gpaScale))
     }
-    val editCourse: (CourseEntity?) -> Unit = {
-        editingCourse = it
-        initialCourseKind = it?.kind ?: CourseKind.SCHEDULED
-        initialSlot = null
-        editorVisible = true
+    fun openCourse(course: CourseEntity?, kind: CourseKind, slot: SessionInput? = null, makeupHint: String? = null) {
+        editors.open(CourseDraft(course, slot, kind, state.sessions, state.settings.periods.size, state.settings.totalWeeks, makeupHint))
     }
-    val openNewOnlineCourse: () -> Unit = {
-        editingCourse = null
-        initialCourseKind = CourseKind.ONLINE
-        initialSlot = null
-        editorVisible = true
-    }
+    val editCourse: (CourseEntity?) -> Unit = { openCourse(it, it?.kind ?: CourseKind.SCHEDULED) }
+    val openNewOnlineCourse: () -> Unit = { openCourse(null, CourseKind.ONLINE) }
     val openOccurrenceDetail: (CourseEntity, SessionEntity?, LocalDate?) -> Unit = { course, session, date ->
-        detailRequest = DetailRequest(course, session, date)
+        editors.changeDetail(null, DetailRequest(course, session, date))
     }
-    val openOverrides: (LocalDate?) -> Unit = { initialDate ->
-        overrideInitialDate = initialDate
-        overrideManagerVisible = true
+    val openOverrides: (LocalDate?) -> Unit = open@{ initialDate ->
+        if (editors.active != null || editors.detail != null || editors.showOverrides) return@open
+        editors.showOverrides = true
+        if (initialDate != null) {
+            val current = state.dayOverrides.firstOrNull { it.date == initialDate.toString() }
+            editors.open(OverrideDraft(initialDate, current, state.settings))
+        }
     }
-    val openExamEditor: (ExamEntity?) -> Unit = { exam ->
-        editingExam = exam
-        examEditorVisible = true
-    }
-    val openEmptySlot: (Int, Int, Int) -> Unit = { weekday, startPeriod, endPeriod ->
-        editingCourse = null
-        initialCourseKind = CourseKind.SCHEDULED
-        initialSlot = SessionInput(
-            weekday = weekday,
-            startPeriod = startPeriod,
-            endPeriod = endPeriod,
-            weekType = WeekType.ALL,
-            weekText = "1-${state.settings.totalWeeks}"
-        )
-        editorVisible = true
+    val openExamEditor: (ExamEntity?) -> Unit = { editors.open(ExamDraft(it)) }
+    val openEmptySlot: (SessionInput, String?) -> Unit = { slot, makeupHint ->
+        openCourse(null, CourseKind.SCHEDULED, slot, makeupHint)
     }
 
     val appearance = state.appearanceSettings
@@ -228,15 +239,23 @@ fun AppRoot(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(MaterialTheme.colorScheme.background.copy(alpha = appearance.backgroundDimAlpha.coerceIn(0.15f, 0.85f)))
-            )
+            // Protect text drawn directly over the image, particularly the title and status bar.
+            val background = MaterialTheme.colorScheme.background
+            val alpha = appearance.backgroundDimAlpha.coerceIn(0.15f, 0.85f)
+            val header = background.copy(alpha = alpha.coerceAtLeast(0.80f))
+            val fadeEnd = with(LocalDensity.current) { 144.dp.toPx() }
+            val scrim = remember(background, alpha, fadeEnd) {
+                Brush.verticalGradient(
+                    0f to header, 0.48f to header, 1f to background.copy(alpha = alpha),
+                    endY = fadeEnd
+                )
+            }
+            Box(Modifier.fillMaxSize().background(scrim))
         }
     Scaffold(
         containerColor = if (bgActive) Color.Transparent else MaterialTheme.colorScheme.background,
-        snackbarHost = { if (detailRequest == null) SnackbarHost(snackbar) },
+        contentColor = MaterialTheme.colorScheme.onBackground,
+        snackbarHost = { if (editors.detail == null) SnackbarHost(snackbar) },
         bottomBar = {
             NavigationBar(
                 containerColor = if (bgActive) {
@@ -254,7 +273,15 @@ fun AppRoot(
                 items.forEachIndexed { index, item ->
                     NavigationBarItem(
                         selected = state.selectedTab == index,
-                        onClick = { viewModel.selectTab(index) },
+                        onClick = {
+                            jumpToExams = false
+                            examsFromToday = false
+                            when {
+                                state.selectedTab != index -> viewModel.selectTab(index)
+                                index == 1 -> viewModel.openCurrentWeekTab()
+                                else -> tabReselect++
+                            }
+                        },
                         icon = { Icon(item.second, contentDescription = item.third) },
                         label = { Text(item.first) },
                         colors = NavigationBarItemDefaults.colors(
@@ -278,73 +305,92 @@ fun AppRoot(
             if (state.loading) {
                 CircularProgressIndicator(Modifier.align(Alignment.Center))
             } else {
-                when (state.selectedTab) {
-                    0 -> TodayScreen(
-                        state = state,
-                        onCourseOccurrence = openOccurrenceDetail,
-                        onShowWeek = { viewModel.selectTab(1) },
-                        onEditExam = openExamEditor,
-                        onManageOverrides = openOverrides,
-                        onEditCourse = editCourse,
-                        onAddOnlineCourse = openNewOnlineCourse,
-                        onToggleCourseTodo = viewModel::toggleCourseTodo,
-                        onOpenCourseById = { courseId ->
-                            state.courses.firstOrNull { it.id == courseId }?.let { target ->
-                                detailRequest = DetailRequest(target, null, null)
-                            }
-                        },
-                        onOpenPayCode = {
-                            if (EcardPaymentCodeClient.hasKey()) {
-                                payCodeDialogVisible = true
-                            } else {
-                                openPortal(SitPortalUrls.ECARD_QRCODE)
-                            }
-                        },
-                        onOpenPortal = openPortal,
-                        onImportScheduleGuided = { openGuidedPortal(GuidedPortalTask.JWXT_SCHEDULE) },
-                        onEditActivity = { editingActivity = it }
-                    )
-                    1 -> WeekScreen(
-                        state = state,
-                        onWeek = viewModel::selectWeek,
-                        onCourseOccurrence = openOccurrenceDetail,
-                        onEmptySlot = openEmptySlot,
-                        onManageOverrides = openOverrides,
-                        onEditExam = openExamEditor,
-                        onOpenPortal = openPortal,
-                        onImportScheduleGuided = { openGuidedPortal(GuidedPortalTask.JWXT_SCHEDULE) },
-                        onSyncJwxtAllGuided = { openGuidedPortal(GuidedPortalTask.JWXT_ALL) },
-                        onEditCourse = editCourse,
-                        onAddOnlineCourse = openNewOnlineCourse,
-                        onUpdateAppearance = { updated ->
-                            scope.launch { viewModel.saveAppearanceSettings(updated) }
-                        },
-                        onMessage = message,
-                        onEditActivity = { editingActivity = it }
-                    )
-                    2 -> CampusScreen(
-                        state = state,
-                        viewModel = viewModel,
-                        onOpenPortal = openPortal,
-                        onOpenGuidedPortal = openGuidedPortal,
-                        onRecoverEcard = recoverEcard,
-                        onEditGrade = openGradeEditor,
-                        message = message
-                    )
-                    else -> MyScreen(
-                        state = state,
-                        viewModel = viewModel,
-                        onCourse = editCourse,
-                        onEditExam = openExamEditor,
-                        onManageOverrides = openOverrides,
-                        message = message
-                    )
+                tabState.SaveableStateProvider(state.selectedTab) {
+                    when (state.selectedTab) {
+                        0 -> TodayScreen(
+                            state = state,
+                            tabReselect = tabReselect,
+                            onCourseOccurrence = openOccurrenceDetail,
+                            onShowWeek = viewModel::openCurrentWeekTab,
+                            onShowExams = {
+                                jumpToExams = true
+                                examsFromToday = true
+                                viewModel.selectTab(3)
+                            },
+                            onEditExam = openExamEditor,
+                            onManageOverrides = openOverrides,
+                            onEditCourse = editCourse,
+                            onAddOnlineCourse = openNewOnlineCourse,
+                            onToggleCourseTodo = viewModel::toggleCourseTodo,
+                            onOpenCourseById = { courseId ->
+                                state.courses.firstOrNull { it.id == courseId }?.let { target ->
+                                    editors.changeDetail(null, DetailRequest(target, null, null))
+                                }
+                            },
+                            onOpenPayCode = {
+                                if (EcardPaymentCodeClient.hasKey()) {
+                                    payCodeDialogVisible = true
+                                } else {
+                                    openPortal(SitPortalUrls.ECARD_QRCODE)
+                                }
+                            },
+                            onOpenPortal = openPortal,
+                            onImportScheduleGuided = { openGuidedPortal(GuidedPortalTask.JWXT_SCHEDULE) },
+                            onEditActivity = { editors.open(ActivityDraft(it)) }
+                        )
+                        1 -> WeekScreen(
+                            state = state,
+                            onWeek = viewModel::selectWeek,
+                            onWeekSettled = viewModel::recordSettledWeek,
+                            onCurrentWeek = viewModel::openCurrentWeekTab,
+                            onCourseOccurrence = openOccurrenceDetail,
+                            onEmptySlot = openEmptySlot,
+                            onManageOverrides = openOverrides,
+                            onEditExam = openExamEditor,
+                            onOpenPortal = openPortal,
+                            onImportScheduleGuided = { openGuidedPortal(GuidedPortalTask.JWXT_SCHEDULE) },
+                            onSyncJwxtAllGuided = { openGuidedPortal(GuidedPortalTask.JWXT_ALL) },
+                            onEditCourse = editCourse,
+                            onAddOnlineCourse = openNewOnlineCourse,
+                            onUpdateAppearance = { change ->
+                                scope.launch {
+                                    viewModel.updateAppearance(change).onFailure { message("课表显示设置未能保存，请重试") }
+                                }
+                            },
+                            onMessage = message,
+                            onEditActivity = { editors.open(ActivityDraft(it)) }
+                        )
+                        2 -> CampusScreen(
+                            state = state,
+                            tabReselect = tabReselect,
+                            viewModel = viewModel,
+                            onOpenPortal = openPortal,
+                            onOpenGuidedPortal = openGuidedPortal,
+                            onRecoverEcard = recoverEcard,
+                            onEditing = { campusEditing = it },
+                            onEditGrade = openGradeEditor,
+                            onEditActivity = { editors.open(ActivityDraft(it)) },
+                            onEditRecord = { editors.open(SecondClassRecordDraft(it)) },
+                            message = message
+                        )
+                        else -> MyScreen(
+                            state = state,
+                            tabReselect = tabReselect,
+                            openExams = jumpToExams,
+                            onExamsOpened = { jumpToExams = false },
+                            viewModel = viewModel,
+                            onCourse = editCourse,
+                            onEditExam = openExamEditor,
+                            onManageOverrides = openOverrides,
+                            message = message
+                        )
+                    }
                 }
             }
         }
     }
 
-    detailRequest?.let { req ->
+    if (!state.loading) editors.detail?.let { req ->
         val course = state.courses.firstOrNull { it.id == req.course.id } ?: req.course
         val courseSessions = state.sessions.filter { it.courseId == course.id }
         val activeException = if (req.date != null && req.session != null) {
@@ -353,7 +399,25 @@ fun AppRoot(
             null
         }
         val courseTodos = state.courseTodos.filter { it.courseId == course.id }
+        val overlapping = remember(
+            req, state.courses, state.sessions, state.settings, state.dayOverrides, state.sessionExceptions
+        ) {
+            if (req.date == null || req.session == null) emptyList() else {
+                val occurrences = ScheduleLogic.planForDate(
+                    req.date, state.courses, state.sessions, state.settings, state.dayOverrides, state.sessionExceptions
+                ).occurrences
+                val shown = occurrences.firstOrNull { it.session.id == req.session.id }
+                if (shown == null) emptyList() else occurrences.filter {
+                    it.session.id != shown.session.id && it.start < shown.end && shown.start < it.end
+                }
+            }
+        }
         CourseDetailSheet(
+            editors = editors,
+            overlapping = overlapping,
+            onSelectOverlap = { other ->
+                editors.changeDetail(req, DetailRequest(other.course, other.session, req.date))
+            },
             course = course,
             sessions = courseSessions,
             periods = state.settings.periods,
@@ -367,50 +431,41 @@ fun AppRoot(
             onToggleTodo = viewModel::toggleCourseTodo,
             onDeleteTodo = viewModel::deleteCourseTodo,
             onCancelSingleSession = {
-                if (req.date != null && req.session != null) {
-                    viewModel.cancelSingleSession(req.date, req.session.id)
-                    detailRequest = null
+                val result = viewModel.cancelSingleSession(requireNotNull(req.date), requireNotNull(req.session).id)
+                result.onSuccess {
                     message("已设为 ${req.date.monthValue}月${req.date.dayOfMonth}日停课，可在「调休」中恢复")
                 }
             },
-            onChangeSingleLocation = { newLoc ->
-                if (req.date != null && req.session != null) {
-                    viewModel.saveSessionLocationOverride(req.date, req.session.id, newLoc)
-                    message(if (newLoc.isBlank()) "已恢复默认教室" else "当日教室已临时改至 ${newLoc.trim()}")
-                }
+            onChangeSingleLocation = { expected, newLoc ->
+                viewModel.saveSessionLocationOverride(requireNotNull(req.date), requireNotNull(req.session).id, expected, newLoc)
             },
-            onDismiss = { detailRequest = null },
+            onDismiss = { editors.changeDetail(req, null) },
             onEdit = {
-                detailRequest = null
-                editCourse(course)
+                if (editors.changeDetail(req, null)) editCourse(course)
             }
         )
     }
 
-    if (overrideManagerVisible) {
+    if (editors.showOverrides && !state.loading) {
         ScheduleOverridesDialog(
             state = state,
-            initialEditDate = overrideInitialDate,
-            onDismiss = { overrideManagerVisible = false },
-            onSaveOverride = viewModel::saveDayOverride,
-            onImportSit2026Fall = viewModel::importSit2026FallOverrides,
-            onDeleteOverride = viewModel::deleteDayOverride,
-            onDeleteSessionException = viewModel::deleteSessionException,
-            message = message
+            editors = editors,
+            onDismiss = { editors.showOverrides = false },
+            onSaveOverride = viewModel::commitDayOverrides,
+            onRestoreSession = viewModel::restoreSessionException
         )
     }
 
-    if (examEditorVisible) {
+    if (activeEditor is ExamDraft) {
         ExamEditorDialog(
-            exam = editingExam,
+            draft = activeEditor,
             courses = state.courses,
             settings = state.settings,
-            onDismiss = { examEditorVisible = false },
+            onDismiss = { editors.close(activeEditor) },
             onSave = { input ->
-                val result = viewModel.saveExam(input)
+                val result = editors.save(activeEditor) { viewModel.saveExam(input) }
                 if (result.isSuccess) {
-                    examEditorVisible = false
-                    val base = if (editingExam == null) "考试已添加" else "考试已保存"
+                    val base = if (activeEditor.exam == null) "考试已添加" else "考试已保存"
                     if (state.reminderSettings.examReminderEnabled && !ReminderScheduler.canPostNotifications(context)) {
                         message("$base（如需考前弹窗，请在「我的 → 提醒」开启通知权限）")
                     } else {
@@ -420,34 +475,30 @@ fun AppRoot(
                 result
             },
             onDelete = {
-                editingExam?.let { viewModel.deleteExam(it.id) }
-                examEditorVisible = false
-                message("考试已删除")
+                deleteEntry(activeEditor, "考试已删除") {
+                    viewModel.deleteExam(checkNotNull(activeEditor.exam).id)
+                }
             }
         )
     }
 
-    if (editorVisible) {
+    if (activeEditor is CourseDraft) {
         CourseEditorDialog(
-            course = editingCourse,
-            initialSession = initialSlot,
-            initialKind = editingCourse?.kind ?: initialCourseKind,
-            allSessions = state.sessions,
+            draft = activeEditor,
             periodCount = state.settings.periods.size,
             totalWeeks = state.settings.totalWeeks,
-            onDismiss = { editorVisible = false },
+            onDismiss = { editors.close(activeEditor) },
             onSave = { input ->
-                val result = viewModel.saveCourse(input)
+                val result = editors.save(activeEditor) { viewModel.saveCourse(input) }
                 if (result.isSuccess) {
-                    editorVisible = false
-                    message(if (editingCourse == null) "课程已添加" else "课程已保存")
+                    message(if (activeEditor.course == null) "课程已添加" else "课程已保存")
                 }
                 result
             },
             onDelete = {
-                editingCourse?.let { viewModel.deleteCourse(it.id) }
-                editorVisible = false
-                message("课程已删除")
+                deleteEntry(activeEditor, "课程已删除") {
+                    viewModel.deleteCourse(checkNotNull(activeEditor.course).id)
+                }
             }
         )
     }
@@ -488,53 +539,80 @@ fun AppRoot(
     }
     }
 
-    if (gradeEditorVisible) {
+    if (activeEditor is GradeDraft) {
         GradeEditorDialog(
-            grade = editingGrade,
+            draft = activeEditor,
             gpaScale = state.campusProfile.gpaScale,
-            onDismiss = { gradeEditorVisible = false },
+            onDismiss = { editors.close(activeEditor) },
             onSave = { input ->
-                val result = viewModel.saveGrade(input)
+                val result = editors.save(activeEditor) { viewModel.saveGrade(input) }
                 if (result.isSuccess) {
-                    gradeEditorVisible = false
-                    message(if (editingGrade == null) "成绩已添加" else "成绩已保存")
+                    message(if (activeEditor.grade == null) "成绩已添加" else "成绩已保存")
                 }
                 result
             },
             onDelete = {
-                editingGrade?.let { viewModel.deleteGrade(it.id) }
-                gradeEditorVisible = false
-                message("成绩已删除")
+                deleteEntry(activeEditor, "成绩已删除") {
+                    viewModel.deleteGrade(checkNotNull(activeEditor.grade).id)
+                }
             }
         )
     }
 
-    editingActivity?.let { targetActivity ->
+    if (activeEditor is SecondClassRecordDraft) {
+        SecondClassRecordEditorDialog(
+            initial = activeEditor.initial,
+            rubric = state.secondClassConfig.rubric,
+            draft = activeEditor,
+            onDismiss = { editors.close(activeEditor) },
+            onDelete = activeEditor.initial?.let { target ->
+                {
+                    deleteEntry(activeEditor, "已删除二课记录「${target.title}」") {
+                        viewModel.deleteSecondClassRecord(target.id)
+                    }
+                }
+            },
+            onSave = { id, title, category, subCategory, creditsText, status, note ->
+                editors.save(activeEditor) {
+                    viewModel.saveSecondClassRecord(id, title, category, subCategory, creditsText, status, note = note)
+                }.onSuccess { message("二课记录已保存") }
+            }
+        )
+    }
+
+    if (activeEditor is ActivityDraft) {
+        val targetActivity = activeEditor.initial
         CampusActivityEditorDialog(
             initial = targetActivity,
+            draft = activeEditor,
             state = state,
-            onDismiss = { editingActivity = null },
-            onDelete = {
-                viewModel.deleteCampusActivity(targetActivity.id)
-                message("已删除校园活动「${targetActivity.title}」")
+            onDismiss = { editors.close(activeEditor) },
+            onDelete = targetActivity?.let { target ->
+                {
+                    deleteEntry(activeEditor, "已删除校园活动「${target.title}」") {
+                        viewModel.deleteCampusActivity(target.id)
+                    }
+                }
             },
             onSave = { id, title, category, subCategory, dateText, startTimeText, endTimeText, location, expectedCreditsText, showInSchedule, reminderEnabled, remindEvaluate, schoolStatus, note ->
-                viewModel.saveCampusActivity(
-                    id = id,
-                    title = title,
-                    category = category,
-                    subCategory = subCategory,
-                    dateText = dateText,
-                    startTimeText = startTimeText,
-                    endTimeText = endTimeText,
-                    location = location,
-                    expectedCreditsText = expectedCreditsText,
-                    showInSchedule = showInSchedule,
-                    reminderEnabled = reminderEnabled,
-                    remindEvaluate = remindEvaluate,
-                    schoolStatus = schoolStatus,
-                    note = note
-                ).also { res ->
+                editors.save(activeEditor) {
+                    viewModel.saveCampusActivity(
+                        id = id,
+                        title = title,
+                        category = category,
+                        subCategory = subCategory,
+                        dateText = dateText,
+                        startTimeText = startTimeText,
+                        endTimeText = endTimeText,
+                        location = location,
+                        expectedCreditsText = expectedCreditsText,
+                        showInSchedule = showInSchedule,
+                        reminderEnabled = reminderEnabled,
+                        remindEvaluate = remindEvaluate,
+                        schoolStatus = schoolStatus,
+                        note = note
+                    )
+                }.also { res ->
                     if (res.isSuccess) message("校园活动已保存")
                 }
             }
@@ -543,8 +621,7 @@ fun AppRoot(
     }
 
     if (updatesEnabled && !state.loading && !payCodeDialogVisible && portalInitialUrl == null &&
-        !editorVisible && detailRequest == null && !examEditorVisible && !overrideManagerVisible &&
-        !gradeEditorVisible && editingActivity == null
+        !editing && editors.detail == null && !editors.showOverrides
     ) {
         val availableUpdate by viewModel.availableUpdate.collectAsState()
         availableUpdate?.let { info ->

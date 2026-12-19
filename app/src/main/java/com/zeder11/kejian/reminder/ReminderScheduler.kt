@@ -264,10 +264,56 @@ object ReminderScheduler {
     private const val KEY_LAST_FULL_SYNC_MS = "last_full_sync_ms"
     private const val RESYNC_THROTTLE_MS = 3L * 24L * 60L * 60L * 1_000L
 
-    suspend fun sync(context: Context, now: LocalDateTime = LocalDateTime.now()): ReminderSyncResult =
-        withContext(Dispatchers.IO) {
-            syncMutex.withLock { syncLocked(context, now) }
+    // Only accessed under syncMutex. Do not mistake a denied permission check for a scheduled window.
+    // A fresh process must cancel any old alarms once, and a new permission grant must rebuild at once.
+    private var lastDeniedCleanupMs: Long? = null
+
+    internal fun needsWindowRefresh(
+        nowMs: Long, lastFullMs: Long, deniedCleanupMs: Long?, allowed: Boolean
+    ): Boolean {
+        val last = if (allowed) {
+            if (deniedCleanupMs != null) return true
+            lastFullMs
+        } else deniedCleanupMs ?: return true
+        return last <= 0 || nowMs < last || nowMs - last >= RESYNC_THROTTLE_MS
+    }
+
+    internal inline fun <T> replaceAlarmWindow(
+        allowed: Boolean, writeLastFullMs: (Long) -> Unit, replace: () -> T
+    ): T {
+        // Once cancellation starts, even the previous window's resync alarm can be gone.
+        writeLastFullMs(0L)
+        val result = replace()
+        if (allowed) writeLastFullMs(System.currentTimeMillis())
+        return result
+    }
+
+    internal inline fun refreshWidgetsAndRearm(
+        clock: () -> LocalDateTime = LocalDateTime::now,
+        refresh: () -> Unit,
+        rearm: (LocalDateTime) -> Unit
+    ) {
+        // A render spanning midnight or a start/end must still schedule that boundary.
+        val startedAt = clock()
+        try {
+            refresh()
+        } finally {
+            rearm(startedAt)
         }
+    }
+
+    // Widgets may need to catch up on a boundary crossed while drawing. Notifications
+    // must instead exclude triggers already delivered during rendering or a lock wait.
+    internal class WindowClock(
+        val widgetAt: LocalDateTime,
+        val reminderNow: () -> LocalDateTime = LocalDateTime::now
+    )
+
+    suspend fun sync(
+        context: Context, now: LocalDateTime? = null, widgetAt: LocalDateTime = now ?: LocalDateTime.now()
+    ): ReminderSyncResult = withContext(Dispatchers.IO) {
+        syncMutex.withLock { syncLocked(context, WindowClock(widgetAt) { now ?: LocalDateTime.now() }) }
+    }
 
     /**
      * Avoids cancelling and re-registering 160+ alarms after every single notification when the
@@ -275,12 +321,15 @@ object ReminderScheduler {
      */
     suspend fun syncIfWindowStale(
         context: Context,
-        now: LocalDateTime = LocalDateTime.now()
+        widgetAt: LocalDateTime = LocalDateTime.now()
     ) = withContext(Dispatchers.IO) {
-        val lastSync = context.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
-            .getLong(KEY_LAST_FULL_SYNC_MS, 0L)
-        if (System.currentTimeMillis() - lastSync >= RESYNC_THROTTLE_MS) {
-            syncMutex.withLock { syncLocked(context, now) }
+        // Recheck after acquiring the lock: a concurrent boot/resume may have rebuilt the window.
+        syncMutex.withLock {
+            val lastSync = context.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
+                .getLong(KEY_LAST_FULL_SYNC_MS, 0L)
+            if (needsWindowRefresh(System.currentTimeMillis(), lastSync, lastDeniedCleanupMs, canPostNotifications(context))) {
+                syncLocked(context, WindowClock(widgetAt))
+            }
         }
     }
 
@@ -307,8 +356,43 @@ object ReminderScheduler {
             }
         }
 
-    private suspend fun syncLocked(context: Context, now: LocalDateTime): ReminderSyncResult {
-        createChannels(context)
+    private suspend fun syncLocked(context: Context, clock: WindowClock): ReminderSyncResult {
+        val allowed = canPostNotifications(context)
+        val cleanupOnly = !allowed && !WidgetAppearanceHelper.hasAnyPinnedWidgets(context)
+        if (cleanupOnly && !needsWindowRefresh(System.currentTimeMillis(), 0L, lastDeniedCleanupMs, allowed = false)) {
+            // A widget may have been removed since the last permission check.
+            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            cancelAlarm(alarmManager, context, WIDGET_REFRESH_ALARM_REQUEST_CODE)
+            return ReminderSyncResult(null, null, 0, 0)
+        }
+
+        val meta = context.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
+        lastDeniedCleanupMs = null
+        val result = replaceAlarmWindow(allowed, writeLastFullMs = { stamp ->
+            if (stamp != 0L) {
+                meta.edit().putLong(KEY_LAST_FULL_SYNC_MS, stamp).apply()
+            } else if (meta.getLong(KEY_LAST_FULL_SYNC_MS, 0L) != 0L) {
+                // Already running on Dispatchers.IO. Persist invalidation before cancelling alarms.
+                meta.edit().remove(KEY_LAST_FULL_SYNC_MS).commit()
+            }
+        }) {
+            createChannels(context)
+            if (cleanupOnly) {
+                cancel(context)
+                NotificationManagerCompat.from(context).cancel(ONGOING_CLASS_NOTIFICATION_ID)
+                ReminderSyncResult(null, null, 0, 0)
+            } else {
+                scheduleWindowLocked(context, clock, allowed)
+            }
+        }
+        if (!allowed) lastDeniedCleanupMs = System.currentTimeMillis()
+        return result
+    }
+
+    private suspend fun scheduleWindowLocked(
+        context: Context, clock: WindowClock, allowed: Boolean
+    ): ReminderSyncResult {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val app = context.applicationContext as KeJianApplication
         val reminder = app.settingsStore.reminderSettings.first()
         val semester = app.repository.currentSettings()
@@ -320,13 +404,13 @@ object ReminderScheduler {
         val exams = dao.getExamsOnce()
         val campusActivities = dao.getCampusActivitiesOnce()
 
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val zone = ZoneId.systemDefault()
 
+        val now = clock.reminderNow()
         cancel(context)
         scheduleWidgetBoundaryLocked(
             context = context,
-            now = now,
+            now = clock.widgetAt,
             alarmManager = alarmManager,
             zone = zone,
             courses = courses,
@@ -337,7 +421,7 @@ object ReminderScheduler {
             exams = exams,
             campusActivities = campusActivities
         )
-        if (!canPostNotifications(context)) {
+        if (!allowed) {
             NotificationManagerCompat.from(context).cancel(ONGOING_CLASS_NOTIFICATION_ID)
             return ReminderSyncResult(null, null, 0, 0)
         }
@@ -549,13 +633,7 @@ object ReminderScheduler {
         }
 
         if (reminder.weeklyOnlineReminderEnabled) {
-            val today = now.toLocalDate()
-            val monday = runCatching { java.time.LocalDate.parse(semester.firstWeekMonday) }.getOrNull() ?: today
-            val currentWeek = ScheduleLogic.teachingWeek(today, monday)
-            val activeOnline = ScheduleLogic.focusOnlineCoursesForToday(courses, currentWeek, today)
-                .filter { it.isActiveInWeek }
-            if (activeOnline.isNotEmpty()) {
-                val triggerAt = nextOnlineDigestTrigger(now)
+            nextOnlineDigestTrigger(now, semester, courses)?.let { triggerAt ->
                 val triggerMillis = triggerAt.atZone(zone).toInstant().toEpochMilli()
                 val digestIntent = Intent(context, ReminderReceiver::class.java).apply {
                     putExtra(EXTRA_KIND, KIND_ONLINE_DIGEST)
@@ -593,10 +671,6 @@ object ReminderScheduler {
             )
         }
 
-        context.getSharedPreferences(META_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putLong(KEY_LAST_FULL_SYNC_MS, System.currentTimeMillis())
-            .apply()
         return ReminderSyncResult(nextClass, nextExam, upcomingClasses.size, upcomingExams.size)
     }
 
@@ -644,6 +718,25 @@ object ReminderScheduler {
             useAlarmClock = false,
             wakeup = false
         )
+    }
+
+    internal fun nextOnlineDigestTrigger(
+        now: LocalDateTime, semester: SemesterSettings, courses: List<CourseEntity>
+    ): LocalDateTime? {
+        val monday = runCatching { java.time.LocalDate.parse(semester.firstWeekMonday) }.getOrNull()
+            ?: now.toLocalDate()
+        // The next active teaching week may start before the rolling alarm window is rebuilt.
+        val windowEnd = now.plusDays(PRESCHEDULE_HORIZON_DAYS)
+        var candidate = nextOnlineDigestTrigger(now)
+        while (candidate <= windowEnd) {
+            val date = candidate.toLocalDate()
+            val week = ScheduleLogic.teachingWeek(date, monday)
+            if (ScheduleLogic.focusOnlineCoursesForToday(courses, week, date).any { it.isActiveInWeek }) {
+                return candidate
+            }
+            candidate = nextOnlineDigestTrigger(candidate)
+        }
+        return null
     }
 
     internal fun nextOnlineDigestTrigger(now: LocalDateTime): LocalDateTime {

@@ -9,10 +9,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -43,13 +45,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.zeder11.kejian.data.CampusActivityEntity
@@ -65,19 +67,18 @@ import com.zeder11.kejian.logic.ScheduleLogic
 import com.zeder11.kejian.logic.SecondClassCategoryProgress
 import com.zeder11.kejian.logic.SecondClassDashboardState
 import com.zeder11.kejian.logic.SecondClassLogic
-import kotlinx.coroutines.launch
 
 internal fun LazyListScope.secondClassSection(
     state: UiState,
     dashboard: SecondClassDashboardState,
+    showingRecords: Boolean,
+    onShowRecords: (Boolean) -> Unit,
     expandedCategories: Set<SecondClassCategory>,
     onToggleCategory: (SecondClassCategory) -> Unit,
     onOpenXgSyncAll: () -> Unit,
     onOpenRubricSettings: () -> Unit,
     onEditRecord: (SecondClassRecordEntity?) -> Unit,
-    onDeleteRecord: (SecondClassRecordEntity) -> Unit,
-    onEditActivity: (CampusActivityEntity?) -> Unit,
-    onDeleteActivity: (CampusActivityEntity) -> Unit
+    onEditActivity: (CampusActivityEntity?) -> Unit
 ) {
     // 1. Hero Summary Card
     item(key = "sc_hero") {
@@ -201,15 +202,62 @@ internal fun LazyListScope.secondClassSection(
         }
     }
 
-    // 3. Unified Activities & Records Card with compact 2-tab switch
     item(key = "sc_bottom_tabs") {
-        SecondClassActivitiesAndRecordsCard(
-            state = state,
-            onEditActivity = onEditActivity,
-            onDeleteActivity = onDeleteActivity,
-            onEditRecord = onEditRecord,
-            onDeleteRecord = onDeleteRecord
-        )
+        SecondClassListHeader(state, showingRecords, onShowRecords) {
+            if (showingRecords) onEditRecord(null) else onEditActivity(null)
+        }
+    }
+    if (showingRecords) {
+        val (estimated, certified) = state.secondClassRecords.partition { it.status == SecondClassRecordStatus.ESTIMATED }
+        val certifiedIds = certified.mapTo(hashSetOf()) { it.id }
+        if (estimated.isNotEmpty()) {
+            item(key = "sc_estimates") {
+                SectionCaption("本地估算（${estimated.size}） · 未关联 +${SecondClassLogic.formatCredits(dashboard.totalEstimatedScaled)}")
+            }
+        }
+        fun addRecords(records: List<SecondClassRecordEntity>) {
+            items(records, key = { "record:${it.id}" }, contentType = { "record" }) { rec ->
+                SecondClassRecordRow(
+                    record = rec,
+                    linked = rec.status == SecondClassRecordStatus.ESTIMATED && rec.linkedRecordId in certifiedIds,
+                    onEdit = { onEditRecord(rec) }
+                )
+            }
+        }
+        addRecords(estimated)
+        if (certified.isNotEmpty()) {
+            item(key = "sc_certified") { SectionCaption("学校认定（${certified.size}）") }
+            addRecords(certified)
+        }
+    } else {
+        val (pending, scheduled) = SecondClassLogic.partitionActivities(state.campusActivities)
+        if (scheduled.isNotEmpty()) {
+            item(key = "sc_scheduled") { SectionCaption("已排期（${scheduled.size}）") }
+            items(scheduled, key = { "activity:${it.id}" }, contentType = { "activity" }) { act ->
+                val conflicts = remember(
+                    act, state.courses, state.sessions, state.settings, state.dayOverrides,
+                    state.sessionExceptions, state.exams, state.campusActivities
+                ) {
+                    ScheduleLogic.activityConflictsOnDate(
+                        activity = act, courses = state.courses, sessions = state.sessions,
+                        settings = state.settings, dayOverrides = state.dayOverrides,
+                        sessionExceptions = state.sessionExceptions, exams = state.exams,
+                        otherActivities = state.campusActivities
+                    )
+                }
+                val hint = conflicts.firstOrNull()?.let { c ->
+                    "与${c.kind}「${c.label}」(${c.start}-${c.end})冲突" +
+                        if (conflicts.size > 1) " 等${conflicts.size}项" else ""
+                }
+                CampusActivityRow(act, hint) { onEditActivity(act) }
+            }
+        }
+        if (pending.isNotEmpty()) {
+            item(key = "sc_pending") { SectionCaption("待安排（${pending.size}）") }
+            items(pending, key = { "activity:${it.id}" }, contentType = { "activity" }) { act ->
+                CampusActivityRow(act, null) { onEditActivity(act) }
+            }
+        }
     }
 }
 
@@ -356,157 +404,41 @@ private fun SecondClassCategoryRow(
 }
 
 @Composable
-private fun SecondClassActivitiesAndRecordsCard(
-    state: UiState,
-    onEditActivity: (CampusActivityEntity?) -> Unit,
-    onDeleteActivity: (CampusActivityEntity) -> Unit,
-    onEditRecord: (SecondClassRecordEntity?) -> Unit,
-    onDeleteRecord: (SecondClassRecordEntity) -> Unit
-) {
-    var innerTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 校园活动, 1 = 学分明细
-    val (pendingActivities, scheduledActivities) = remember(state.campusActivities) {
-        SecondClassLogic.partitionActivities(state.campusActivities)
-    }
-    val estimated = remember(state.secondClassRecords) {
-        state.secondClassRecords.filter { it.status == SecondClassRecordStatus.ESTIMATED }
-    }
-    val certified = remember(state.secondClassRecords) {
-        state.secondClassRecords.filter { it.status == SecondClassRecordStatus.CERTIFIED }
-    }
+private fun SectionCaption(label: String) {
+    Text(label, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SecondClassListHeader(
+    state: UiState,
+    records: Boolean,
+    onShowRecords: (Boolean) -> Unit,
+    onAdd: () -> Unit
+) {
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(alpha = LocalCardAlpha.current),
-        shape = RoundedCornerShape(20.dp),
-        tonalElevation = 1.dp,
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = innerTab == 0,
-                    onClick = { innerTab = 0 },
-                    label = { Text("校园活动 (${state.campusActivities.size})") }
-                )
-                FilterChip(
-                    selected = innerTab == 1,
-                    onClick = { innerTab = 1 },
-                    label = { Text("学分明细 (${state.secondClassRecords.size})") }
-                )
-                Spacer(Modifier.weight(1f))
-                TextButton(
-                    onClick = { if (innerTab == 0) onEditActivity(null) else onEditRecord(null) }
-                ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(selected = !records, onClick = { onShowRecords(false) },
+                    label = { Text("校园活动 (${state.campusActivities.size})") })
+                FilterChip(selected = records, onClick = { onShowRecords(true) },
+                    label = { Text("学分明细 (${state.secondClassRecords.size})") })
+                TextButton(onClick = onAdd) {
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(2.dp))
-                    Text(if (innerTab == 0) "添加" else "补录")
+                    Text(if (records) "补录" else "添加")
                 }
             }
-
-            if (innerTab == 0) {
-                if (state.campusActivities.isEmpty()) {
-                    Text(
-                        "暂无活动，点「一键同步」或右上角添加。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (scheduledActivities.isNotEmpty()) {
-                    Text(
-                        "已排期（${scheduledActivities.size}）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    scheduledActivities.forEach { act ->
-                        val conflicts = remember(
-                            act,
-                            state.courses,
-                            state.sessions,
-                            state.settings,
-                            state.dayOverrides,
-                            state.sessionExceptions,
-                            state.exams,
-                            state.campusActivities
-                        ) {
-                            ScheduleLogic.activityConflictsOnDate(
-                                activity = act,
-                                courses = state.courses,
-                                sessions = state.sessions,
-                                settings = state.settings,
-                                dayOverrides = state.dayOverrides,
-                                sessionExceptions = state.sessionExceptions,
-                                exams = state.exams,
-                                otherActivities = state.campusActivities
-                            )
-                        }
-                        val conflictHint = conflicts.firstOrNull()?.let { c ->
-                            "与${c.kind}「${c.label}」(${c.start}-${c.end})冲突" +
-                                if (conflicts.size > 1) " 等${conflicts.size}项" else ""
-                        }
-                        CampusActivityRow(
-                            activity = act,
-                            conflictHint = conflictHint,
-                            onEdit = { onEditActivity(act) },
-                            onDelete = { onDeleteActivity(act) }
-                        )
-                    }
-                }
-                if (pendingActivities.isNotEmpty()) {
-                    if (scheduledActivities.isNotEmpty()) HorizontalDivider()
-                    Text(
-                        "待安排（${pendingActivities.size}）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    pendingActivities.forEach { act ->
-                        CampusActivityRow(
-                            activity = act,
-                            conflictHint = null,
-                            onEdit = { onEditActivity(act) },
-                            onDelete = { onDeleteActivity(act) }
-                        )
-                    }
-                }
-            } else {
-                if (state.secondClassRecords.isEmpty()) {
-                    Text(
-                        "暂无明细，点「一键同步」或右上角补录。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                if (estimated.isNotEmpty()) {
-                    Text(
-                        "本地估算（${estimated.size} · +${SecondClassLogic.formatCredits(estimated.sumOf { it.creditsScaled })}）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    estimated.forEach { rec ->
-                        SecondClassRecordRow(
-                            record = rec,
-                            onEdit = { onEditRecord(rec) },
-                            onDelete = { onDeleteRecord(rec) }
-                        )
-                    }
-                }
-                if (certified.isNotEmpty()) {
-                    if (estimated.isNotEmpty()) HorizontalDivider()
-                    Text(
-                        "学校认定（${certified.size}）",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    certified.forEach { rec ->
-                        SecondClassRecordRow(
-                            record = rec,
-                            onEdit = { onEditRecord(rec) },
-                            onDelete = { onDeleteRecord(rec) }
-                        )
-                    }
-                }
+            if (if (records) state.secondClassRecords.isEmpty() else state.campusActivities.isEmpty()) {
+                Text(
+                    if (records) "暂无明细，点「一键同步」或「补录」。" else "暂无活动，点「一键同步」或「添加」。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -516,11 +448,10 @@ private fun SecondClassActivitiesAndRecordsCard(
 private fun CampusActivityRow(
     activity: CampusActivityEntity,
     conflictHint: String?,
-    onEdit: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onDelete: () -> Unit
+    onEdit: () -> Unit
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = LocalCardAlpha.current),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -558,11 +489,11 @@ private fun CampusActivityRow(
 @Composable
 private fun SecondClassRecordRow(
     record: SecondClassRecordEntity,
-    onEdit: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onDelete: () -> Unit
+    linked: Boolean,
+    onEdit: () -> Unit
 ) {
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = LocalCardAlpha.current),
         shape = RoundedCornerShape(12.dp),
         modifier = Modifier
             .fillMaxWidth()
@@ -575,7 +506,7 @@ private fun SecondClassRecordRow(
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(record.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                 val meta = listOf(
-                    record.status.label,
+                    if (linked) "已关联认定，不重复累计" else record.status.label,
                     record.category.label,
                     record.subCategory,
                     record.note
@@ -584,7 +515,7 @@ private fun SecondClassRecordRow(
             }
             Spacer(Modifier.width(8.dp))
             Text(
-                "+${SecondClassLogic.formatCredits(record.creditsScaled)}",
+                (if (linked) "" else "+") + SecondClassLogic.formatCredits(record.creditsScaled),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
@@ -593,13 +524,26 @@ private fun SecondClassRecordRow(
     }
 }
 
+internal class SecondClassRecordDraft(val initial: SecondClassRecordEntity?) : EditorDraft {
+    var title by mutableStateOf(initial?.title.orEmpty())
+    var category by mutableStateOf(initial?.category ?: SecondClassCategory.MORAL)
+    var subCategory by mutableStateOf(initial?.subCategory.orEmpty())
+    var creditsText by mutableStateOf(initial?.let { SecondClassLogic.formatCredits(it.creditsScaled) } ?: "0.15")
+    var status by mutableStateOf(initial?.status ?: SecondClassRecordStatus.ESTIMATED)
+    var note by mutableStateOf(initial?.note.orEmpty())
+
+    override fun currentInput() = listOf(title, category, subCategory, creditsText, status, note)
+    override val progress = EditorProgress(currentInput())
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SecondClassRecordEditorDialog(
     initial: SecondClassRecordEntity?,
     rubric: SecondClassRubric,
+    draft: SecondClassRecordDraft = remember(initial?.id) { SecondClassRecordDraft(initial) },
     onDismiss: () -> Unit,
-    onDelete: (() -> Unit)? = null,
+    onDelete: (suspend () -> Result<Unit>)? = null,
     onSave: suspend (
         id: String?,
         title: String,
@@ -609,34 +553,41 @@ internal fun SecondClassRecordEditorDialog(
         status: SecondClassRecordStatus,
         note: String
     ) -> Result<Unit>
-) {
-    val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf(initial?.title.orEmpty()) }
-    var category by remember { mutableStateOf(initial?.category ?: SecondClassCategory.MORAL) }
-    var subCategory by remember { mutableStateOf(initial?.subCategory.orEmpty()) }
-    var creditsText by remember {
-        mutableStateOf(initial?.let { SecondClassLogic.formatCredits(it.creditsScaled) } ?: "0.15")
-    }
-    var status by remember { mutableStateOf(initial?.status ?: SecondClassRecordStatus.ESTIMATED) }
-    var note by remember { mutableStateOf(initial?.note.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+) = with(draft) {
     var confirmDelete by remember { mutableStateOf(false) }
+    val editor = rememberEditorActions(onDismiss, progress, ::currentInput)
+    fun validate(): EditorError? {
+        if (title.isBlank()) return EditorError(EditorField.NAME, "请填写活动或项目名称")
+        return secondClassCreditsError(creditsText, optional = false)
+    }
+    val fieldError = if (editor.attempted) validate() else null
 
     val subOptions = remember(category, rubric) {
         SecondClassLogic.subItemOptionsForCategory(category, rubric)
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "手动补录二课学分" else "编辑二课记录") },
+        onDismissRequest = editor::requestDismiss,
+        modifier = Modifier.imePadding(),
+        title = {
+            Column {
+                Text(if (initial == null) "手动补录二课学分" else "编辑二课记录")
+                (editor.failure ?: fieldError?.message)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = title,
-                    onValueChange = { title = it; errorText = null },
+                    isError = fieldError?.field == EditorField.NAME,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    onValueChange = { title = it },
                     label = { Text("活动/项目名称") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -645,10 +596,13 @@ internal fun SecondClassRecordEditorDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     SecondClassCategory.entries.forEach { item ->
                         FilterChip(
+                            enabled = !editor.saving,
                             selected = category == item,
                             onClick = {
-                                category = item
-                                subCategory = ""
+                                if (category != item) {
+                                    category = item
+                                    subCategory = ""
+                                }
                             },
                             label = { Text(item.label) }
                         )
@@ -659,18 +613,21 @@ internal fun SecondClassRecordEditorDialog(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         subOptions.forEach { sub ->
                             FilterChip(
+                                enabled = !editor.saving,
                                 selected = subCategory == sub.label || subCategory == sub.key,
-                                onClick = { subCategory = if (subCategory == sub.label) "" else sub.label },
+                                onClick = { subCategory = if (subCategory == sub.label || subCategory == sub.key) "" else sub.label },
                                 label = { Text(sub.label) }
                             )
                         }
                     }
                 }
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = creditsText,
-                    onValueChange = { creditsText = it; errorText = null },
+                    onValueChange = { creditsText = normalizeEditorNumber(it) },
+                    isError = fieldError?.field == EditorField.CREDITS,
                     label = { Text("学分数值（例如 0.15）") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -678,6 +635,7 @@ internal fun SecondClassRecordEditorDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SecondClassRecordStatus.entries.forEach { st ->
                         FilterChip(
+                            enabled = !editor.saving,
                             selected = status == st,
                             onClick = { status = st },
                             label = { Text(st.label) }
@@ -685,33 +643,31 @@ internal fun SecondClassRecordEditorDialog(
                     }
                 }
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = note,
                     onValueChange = { note = it },
                     label = { Text("备注（可选）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                errorText?.let {
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
             }
         },
         confirmButton = {
-            Button(onClick = {
-                scope.launch {
-                    val result = onSave(initial?.id, title, category, subCategory, creditsText, status, note)
-                    if (result.isSuccess) onDismiss() else errorText = result.exceptionOrNull()?.message
+            Button(enabled = !editor.saving, onClick = {
+                editor.submit(validate() == null) {
+                    onSave(initial?.id, title, category, subCategory, creditsText, status, note)
+                        .onSuccess { onDismiss() }
                 }
-            }) { Text("保存") }
+            }) { Text(if (editor.saving) "保存中…" else "保存") }
         },
         dismissButton = {
             Row {
                 if (initial != null && onDelete != null) {
-                    TextButton(onClick = { confirmDelete = true }) {
+                    TextButton(enabled = !editor.saving, onClick = { confirmDelete = true }) {
                         Text("删除", color = MaterialTheme.colorScheme.error)
                     }
                 }
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(enabled = !editor.saving, onClick = editor::requestDismiss) { Text("取消") }
             }
         }
     )
@@ -724,8 +680,7 @@ internal fun SecondClassRecordEditorDialog(
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
-                    onDelete()
-                    onDismiss()
+                    editor.submit(true, onDelete)
                 }) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
@@ -735,13 +690,40 @@ internal fun SecondClassRecordEditorDialog(
     }
 }
 
+internal class ActivityDraft(val initial: CampusActivityEntity?) : EditorDraft {
+    var title by mutableStateOf(initial?.title.orEmpty())
+    var category by mutableStateOf(initial?.category ?: SecondClassCategory.MORAL)
+    var subCategory by mutableStateOf(initial?.subCategory.orEmpty())
+    var dateText by mutableStateOf(initial?.date.orEmpty())
+    var startTimeText by mutableStateOf(initial?.startTime.orEmpty())
+    var endTimeText by mutableStateOf(initial?.endTime.orEmpty())
+    var location by mutableStateOf(initial?.location.orEmpty())
+    var expectedCreditsText by mutableStateOf(
+        if (initial != null && initial.expectedCreditsScaled > 0) {
+            SecondClassLogic.formatCredits(initial.expectedCreditsScaled)
+        } else ""
+    )
+    var showInSchedule by mutableStateOf(initial?.showInSchedule ?: true)
+    var reminderEnabled by mutableStateOf(initial?.reminderEnabled ?: false)
+    var remindEvaluate by mutableStateOf(initial?.remindEvaluate ?: false)
+    var schoolStatus by mutableStateOf(initial?.schoolStatus ?: CampusActivityStatus.REGISTERED)
+    var note by mutableStateOf(initial?.note.orEmpty())
+
+    override fun currentInput() = listOf(
+        title, category, subCategory, dateText, startTimeText, endTimeText, location,
+        expectedCreditsText, showInSchedule, reminderEnabled, remindEvaluate, schoolStatus, note
+    )
+    override val progress = EditorProgress(currentInput())
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun CampusActivityEditorDialog(
     initial: CampusActivityEntity?,
     state: UiState,
+    draft: ActivityDraft = remember(initial?.id) { ActivityDraft(initial) },
     onDismiss: () -> Unit,
-    onDelete: (() -> Unit)? = null,
+    onDelete: (suspend () -> Result<Unit>)? = null,
     onSave: suspend (
         id: String?,
         title: String,
@@ -758,28 +740,15 @@ internal fun CampusActivityEditorDialog(
         schoolStatus: CampusActivityStatus,
         note: String
     ) -> Result<Unit>
-) {
-    val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf(initial?.title.orEmpty()) }
-    var category by remember { mutableStateOf(initial?.category ?: SecondClassCategory.MORAL) }
-    var subCategory by remember { mutableStateOf(initial?.subCategory.orEmpty()) }
-    var dateText by remember { mutableStateOf(initial?.date.orEmpty()) }
-    var startTimeText by remember { mutableStateOf(initial?.startTime.orEmpty()) }
-    var endTimeText by remember { mutableStateOf(initial?.endTime.orEmpty()) }
-    var location by remember { mutableStateOf(initial?.location.orEmpty()) }
-    var expectedCreditsText by remember {
-        mutableStateOf(
-            if (initial != null && initial.expectedCreditsScaled > 0) {
-                SecondClassLogic.formatCredits(initial.expectedCreditsScaled)
-            } else ""
-        )
+) = with(draft) {
+    var confirmDelete by remember { mutableStateOf(false) }
+    val editor = rememberEditorActions(onDismiss, progress, ::currentInput)
+    fun validate(): EditorError? {
+        if (title.isBlank()) return EditorError(EditorField.NAME, "请填写活动名称")
+        return scheduleEditorError(dateText, startTimeText, endTimeText, optional = true)
+            ?: secondClassCreditsError(expectedCreditsText, optional = true)
     }
-    var showInSchedule by remember { mutableStateOf(initial?.showInSchedule ?: true) }
-    var reminderEnabled by remember { mutableStateOf(initial?.reminderEnabled ?: false) }
-    var remindEvaluate by remember { mutableStateOf(initial?.remindEvaluate ?: false) }
-    var schoolStatus by remember { mutableStateOf(initial?.schoolStatus ?: CampusActivityStatus.REGISTERED) }
-    var note by remember { mutableStateOf(initial?.note.orEmpty()) }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    val fieldError = if (editor.attempted) validate() else null
 
     val previewConflicts = remember(
         dateText, startTimeText, endTimeText, showInSchedule, schoolStatus,
@@ -790,9 +759,9 @@ internal fun CampusActivityEditorDialog(
             id = initial?.id ?: "preview",
             title = title.ifBlank { "活动" },
             category = category,
-            date = dateText.trim().ifBlank { null },
-            startTime = startTimeText.trim().ifBlank { null },
-            endTime = endTimeText.trim().ifBlank { null },
+            date = editorDate(dateText).ifBlank { null },
+            startTime = editorTime(startTimeText).ifBlank { null },
+            endTime = editorTime(endTimeText).ifBlank { null },
             showInSchedule = showInSchedule,
             schoolStatus = schoolStatus
         )
@@ -809,16 +778,27 @@ internal fun CampusActivityEditorDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "添加校园活动" else "编辑校园活动") },
+        onDismissRequest = editor::requestDismiss,
+        modifier = Modifier.imePadding(),
+        title = {
+            Column {
+                Text(if (initial == null) "添加校园活动" else "编辑校园活动")
+                (editor.failure ?: fieldError?.message)?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = title,
-                    onValueChange = { title = it; errorText = null },
+                    isError = fieldError?.field == EditorField.NAME,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    onValueChange = { title = it },
                     label = { Text("活动名称") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
@@ -827,38 +807,31 @@ internal fun CampusActivityEditorDialog(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     SecondClassCategory.entries.forEach { item ->
                         FilterChip(
+                            enabled = !editor.saving,
                             selected = category == item,
                             onClick = { category = item },
                             label = { Text(item.label) }
                         )
                     }
                 }
-                OutlinedTextField(
-                    value = dateText,
-                    onValueChange = { dateText = it; errorText = null },
-                    label = { Text("活动日期（YYYY-MM-DD，留空放入待安排）") },
-                    placeholder = { Text("例如 2026-11-28") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                EditorScheduleField(
+                    EditorField.DATE, dateText, { dateText = it }, "活动日期", "2026-11-28",
+                    fieldError, !editor.saving, hint = "日期和起止时间全部留空即为待安排"
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = startTimeText,
-                        onValueChange = { startTimeText = it; errorText = null },
-                        label = { Text("开始 HH:mm") },
-                        placeholder = { Text("14:00") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    OutlinedTextField(
-                        value = endTimeText,
-                        onValueChange = { endTimeText = it; errorText = null },
-                        label = { Text("结束 HH:mm") },
-                        placeholder = { Text("15:30") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
+                EditorFieldPair(
+                    first = { modifier ->
+                        EditorScheduleField(
+                            EditorField.START, startTimeText, { startTimeText = it }, "开始时间", "14:00",
+                            fieldError, !editor.saving, modifier
+                        )
+                    },
+                    second = { modifier ->
+                        EditorScheduleField(
+                            EditorField.END, endTimeText, { endTimeText = it }, "结束时间", "15:30",
+                            fieldError, !editor.saving, modifier
+                        )
+                    }
+                )
                 if (previewConflicts.isNotEmpty()) {
                     Surface(
                         color = MaterialTheme.colorScheme.errorContainer,
@@ -875,17 +848,21 @@ internal fun CampusActivityEditorDialog(
                     }
                 }
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = location,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     onValueChange = { location = it },
                     label = { Text("地点（可选）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = expectedCreditsText,
-                    onValueChange = { expectedCreditsText = it; errorText = null },
+                    onValueChange = { expectedCreditsText = normalizeEditorNumber(it) },
+                    isError = fieldError?.field == EditorField.CREDITS,
                     label = { Text("预计二课学分（可选，如 0.15）") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Next),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -901,7 +878,7 @@ internal fun CampusActivityEditorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(checked = showInSchedule, onCheckedChange = { showInSchedule = it })
+                    Switch(enabled = !editor.saving, checked = showInSchedule, onCheckedChange = { showInSchedule = it })
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -915,7 +892,7 @@ internal fun CampusActivityEditorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(checked = reminderEnabled, onCheckedChange = { reminderEnabled = it })
+                    Switch(enabled = !editor.saving, checked = reminderEnabled, onCheckedChange = { reminderEnabled = it })
                 }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -929,31 +906,29 @@ internal fun CampusActivityEditorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(checked = remindEvaluate, onCheckedChange = { remindEvaluate = it })
+                    Switch(enabled = !editor.saving, checked = remindEvaluate, onCheckedChange = { remindEvaluate = it })
                 }
                 OutlinedTextField(
+                    enabled = !editor.saving,
                     value = note,
                     onValueChange = { note = it },
                     label = { Text("备注（可选）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                errorText?.let {
-                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
             }
         },
         confirmButton = {
-            Button(onClick = {
-                scope.launch {
-                    val res = onSave(
+            Button(enabled = !editor.saving, onClick = {
+                editor.submit(validate() == null) {
+                    onSave(
                         initial?.id,
                         title,
                         category,
                         subCategory,
-                        dateText,
-                        startTimeText,
-                        endTimeText,
+                        editorDate(dateText),
+                        editorTime(startTimeText),
+                        editorTime(endTimeText),
                         location,
                         expectedCreditsText,
                         showInSchedule,
@@ -961,23 +936,36 @@ internal fun CampusActivityEditorDialog(
                         remindEvaluate,
                         schoolStatus,
                         note
-                    )
-                    if (res.isSuccess) onDismiss() else errorText = res.exceptionOrNull()?.message
+                    ).onSuccess { onDismiss() }
                 }
-            }) { Text("保存") }
+            }) { Text(if (editor.saving) "保存中…" else "保存") }
         },
         dismissButton = {
             Row {
                 if (initial != null && onDelete != null) {
-                    TextButton(onClick = {
-                        onDelete()
-                        onDismiss()
-                    }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+                    TextButton(enabled = !editor.saving, onClick = { confirmDelete = true }) {
+                        Text("删除", color = MaterialTheme.colorScheme.error)
+                    }
                 }
-                TextButton(onClick = onDismiss) { Text("取消") }
+                TextButton(enabled = !editor.saving, onClick = editor::requestDismiss) { Text("取消") }
             }
         }
     )
+
+    if (confirmDelete && initial != null && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除这项校园活动？") },
+            text = { Text("将从本地删除「${initial.title}」及其提醒，不会取消学校报名。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    editor.submit(true, onDelete)
+                }) { Text("确认删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("取消") } }
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

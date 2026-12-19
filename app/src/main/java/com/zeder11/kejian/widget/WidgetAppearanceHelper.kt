@@ -115,18 +115,13 @@ internal object WidgetAppearanceHelper {
         val pending = provider.goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                try {
-                    block()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                }
-                try {
-                    ReminderScheduler.syncWidgetBoundary(context)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                }
+                ReminderScheduler.refreshWidgetsAndRearm(
+                    refresh = { block() },
+                    rearm = { ReminderScheduler.syncWidgetBoundary(context, it) }
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
             } finally {
                 pending.finish()
             }

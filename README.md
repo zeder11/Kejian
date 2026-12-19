@@ -4,7 +4,7 @@
 
 **专为上海应用技术大学（SIT）同学打造的纯本地、无广告 Android 原生课表与校园助手**
 
-![Version](https://img.shields.io/badge/Version-v1.0.3-174e4b)
+![Version](https://img.shields.io/badge/Version-v1.0.5-174e4b)
 ![Android](https://img.shields.io/badge/Android-8.0%2B%20(API%2026%2B)-2e7d5b)
 ![Kotlin](https://img.shields.io/badge/Kotlin-Jetpack%20Compose-7f52ff)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue)
@@ -27,6 +27,13 @@
 | :---: | :---: |
 | ![长图分享与学期归档](docs/screenshots/03-share-archive.png) | ![提醒成绩校园卡与本地隐私](docs/screenshots/04-campus-privacy.png) |
 
+## v1.0.5 更新亮点
+
+- 周课表连续横滑更稳定，考试、活动和线上课合并为一行，可左右滑动查看。
+- 切换页面后保留浏览位置，再点底部「课表」可回到本周。
+- 成绩和第二课堂长列表按需加载，进行中和即将开始的日程优先显示。
+- 旋转屏幕时保留编辑草稿，删除失败可重试。校园卡查询失败时保留原余额和更新时间。
+
 ## 核心功能
 
 ### 1. 课表、调休与日程待办
@@ -35,7 +42,9 @@
 - **课程待办与线上课**：支持课堂作业/实验待办、网课独立管理及每周汇总提醒。
 
 ### 2. 上应大校内数据本地同步（经由融合门户）
-- **正方教务（课表 / 考试 / 成绩与绩点）**：完成统一身份认证后，可从融合门户同步课表、考试及历年成绩。导入前可核对学期与变更，课程详情支持查看课程代码和教学班。
+- **正方教务** 从周课表右上角点「教务」，一次同步课表、考试和成绩。导入前可核对学期和课程变更，课程详情支持查看课程代码和教学班。同步后可查看各项结果，单独重试未完成的项目。
+- **考试倒计时** 学校尚未公布时间的考试会在「今日」和「我的」标为「待定」，不会触发提醒。时间公布后再完整同步一次，即可看到倒计时。待定名单仅缓存在本机，换学期或恢复备份后需重新同步。
+- **目标绩点试算** 选择学期或全部成绩，填写新增学分和目标 GPA，查看还需要取得的平均绩点。
 - **学工第二课堂（`xg.sit.edu.cn`）**：一键拉取学分汇总、认定明细与已报名活动，支持 2024 级 / 2019–2023 级及自定义毕业学分方案核算，单次活动可联动写入课表与会前提醒；切换账号时自动核验学号防串账。
 - **电子校园卡与官网付款码**：自动同步校园卡余额、本月/上月流水及绑定宿舍余电（需从融合门户进入）；付款码快捷入口内置网页版官码页与亮屏保护。
 
@@ -50,7 +59,7 @@
 
 ## 安装与使用
 
-1. 从本仓库 Releases 下载 `KeJian-v1.0.3-release.apk`。支持 Android 8.0 及以上系统。[前往 Releases](https://github.com/zeder11/Kejian/releases)
+1. 从本仓库 Releases 下载 `KeJian-v1.0.5-release.apk`。支持 Android 8.0 及以上系统。[前往 Releases](https://github.com/zeder11/Kejian/releases)
 2. 如果你手机上此前已安装过同签名的旧版正式 APK，可直接覆盖升级；Debug 与 Release 签名不同，切换前请先在「我的 → 数据与备份」导出 JSON 备份。
 3. **校园网提示**：校内正方教务与学工系统受学校内网策略限制，离校使用时需先连接学校 **EasyConnect VPN**；统一身份认证或登录异常时，按引导提示点「查看网页」完成认证即可恢复同步。
 
@@ -65,6 +74,9 @@ cd Kejian
 # 运行 JVM 单元测试（不依赖本地密钥）
 ./gradlew :app:testDebugUnitTest
 
+# 可选，用 Node.js 24 离线验证教务同步脚本和数据库迁移
+node --test app/src/test/js/*.cjs
+
 # 编译 Debug 安装包
 ./gradlew :app:assembleDebug
 
@@ -77,7 +89,7 @@ cd Kejian
 - **语言与界面**：Kotlin 1.9 + Jetpack Compose (Material 3) + AndroidX Glance/AppWidget
 - **本地存储** Room（SQLite，schema v10 含迁移测试）和 Preferences DataStore
 - **网页托管同步**：Android WebView + `WebViewCompat.addWebMessageListener` + 原生 JS 桥接
-- **工程质量** `220+` 条 JVM 单元测试、Compose / Room 仪器测试和 Release Lint
+- **工程质量** JVM 单元测试、教务脚本和数据库迁移模拟测试、Compose / Room 仪器测试和 Release Lint
 
 ## 隐私与免责声明
 

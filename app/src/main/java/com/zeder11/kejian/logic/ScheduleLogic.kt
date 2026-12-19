@@ -203,6 +203,15 @@ object ScheduleLogic {
         return if (nextOccupied) start to start else start to next
     }
 
+    /** Null when there is nothing to watch, zero when a visible reminder preview is stale. */
+    internal fun reminderPreviewDelayMillis(
+        now: LocalDateTime, nextClassAt: LocalDateTime?, nextExamAt: LocalDateTime?
+    ): Long? {
+        val first = listOfNotNull(nextClassAt, nextExamAt).minOrNull() ?: return null
+        if (first <= now) return 0L
+        return ChronoUnit.MILLIS.between(now, first).coerceAtLeast(1L)
+    }
+
     /** Finds the next upcoming class whose reminder trigger time is strictly after [now]. */
     fun nextReminderEvent(
         now: LocalDateTime,
@@ -248,18 +257,26 @@ object ScheduleLogic {
         val makeupDates = dayOverrides
             .filter { it.type == DayOverrideType.MAKEUP }
             .mapNotNull { runCatching { LocalDate.parse(it.date) }.getOrNull() }
-        val earliestDate = (listOf(firstMonday) + makeupDates).minOrNull() ?: firstMonday
-        val latestDate = (listOf(semesterEnd) + makeupDates).maxOrNull() ?: semesterEnd
-        val startDate = maxOf(now.toLocalDate(), earliestDate)
-        if (startDate.isAfter(latestDate)) return emptyList()
+        // Only explicit makeup days can produce classes outside the term.
+        val today = now.toLocalDate()
+        val outside = makeupDates.filter { it >= today && it !in firstMonday..semesterEnd }.distinct().sorted()
+        val dates = sequence {
+            yieldAll(outside.takeWhile { it < firstMonday })
+            var day = maxOf(firstMonday, today)
+            while (day <= semesterEnd) {
+                yield(day)
+                day = day.plusDays(1)
+            }
+            yieldAll(outside.dropWhile { it < firstMonday })
+        }
 
         val lead = minutesBefore.coerceIn(0, 60).toLong()
         val horizonEnd = now.plusDays(horizonDays.coerceAtLeast(1L))
         val safeMax = maxCount.coerceAtLeast(1)
         val results = mutableListOf<ReminderEvent>()
-        var date = startDate
-        while (!date.isAfter(latestDate)) {
-            if (date.isAfter(horizonEnd.toLocalDate()) && results.isNotEmpty()) break
+        val lastStartDate = horizonEnd.plusMinutes(lead).toLocalDate()
+        for (date in dates) {
+            if (date.isAfter(lastStartDate) && results.isNotEmpty()) break
             val occurrences = occurrencesForDate(date, courses, sessions, settings, dayOverrides, sessionExceptions)
             var foundBeyondHorizonOnDay = false
             for (occ in occurrences) {
@@ -283,7 +300,6 @@ object ScheduleLogic {
                 }
             }
             if (foundBeyondHorizonOnDay) break
-            date = date.plusDays(1)
         }
         return results.sortedWith(compareBy({ it.triggerAt }, { it.startAt }, { it.course.name })).take(safeMax)
     }
@@ -691,6 +707,18 @@ object ScheduleLogic {
         return activities
             .filter { SecondClassLogic.isSchedulable(it) && it.date?.trim() == dateStr }
             .sortedWith(compareBy({ it.startTime.orEmpty() }, { it.endTime.orEmpty() }, { it.title }))
+    }
+
+    /** Keep ongoing and forthcoming activities visible even after a busy morning. */
+    internal fun todayActivityPreview(
+        sorted: List<CampusActivityEntity>,
+        now: LocalDateTime
+    ): List<CampusActivityEntity> {
+        if (sorted.size <= 3) return sorted
+        val remaining = sorted.asSequence().filter { activity ->
+            SecondClassLogic.parseActivityWindow(activity)?.let { it.end.atDate(it.date) > now } == true
+        }.take(3).toList()
+        return remaining.ifEmpty { sorted.takeLast(3) }
     }
 
     /** Returns the ongoing or earliest upcoming scheduled campus activity on [today] relative to [now]. */

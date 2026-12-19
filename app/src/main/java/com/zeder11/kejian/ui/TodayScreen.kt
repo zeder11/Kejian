@@ -33,8 +33,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import com.zeder11.kejian.logic.CampusLogic
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,11 +44,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.repeatOnLifecycle
 import com.zeder11.kejian.data.CampusActivityEntity
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.CourseKind
@@ -61,7 +60,7 @@ import com.zeder11.kejian.logic.CourseTodoDisplay
 import com.zeder11.kejian.logic.DaySchedulePlan
 import com.zeder11.kejian.logic.OnlineCourseStatus
 import com.zeder11.kejian.logic.ScheduleLogic
-import kotlinx.coroutines.delay
+import com.zeder11.kejian.logic.SecondClassLogic
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -81,19 +80,11 @@ fun TodayScreen(
     onOpenPayCode: () -> Unit = {},
     onOpenPortal: (String) -> Unit = {},
     onImportScheduleGuided: () -> Unit = { onOpenPortal(SitPortalUrls.JWXT_HOME) },
-    onEditActivity: (CampusActivityEntity) -> Unit = {}
+    onEditActivity: (CampusActivityEntity) -> Unit = {},
+    onShowExams: () -> Unit = {},
+    tabReselect: Int = 0
 ) {
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var now by remember { mutableStateOf(LocalDateTime.now()) }
-    LaunchedEffect(lifecycleOwner) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
-            while (true) {
-                now = LocalDateTime.now()
-                val millisToNextMinute = (60_000L - (System.currentTimeMillis() % 60_000L)).coerceIn(1_000L, 60_000L)
-                delay(millisToNextMinute)
-            }
-        }
-    }
+    val now = rememberScheduleTime()
     val today = now.toLocalDate()
     val tomorrow = today.plusDays(1)
     val todayPlan = remember(
@@ -112,8 +103,17 @@ fun TodayScreen(
     val upcomingExams = remember(state.exams, now) {
         ScheduleLogic.partitionExams(state.exams, now).first
     }
+    val pending = remember(state.exams, state.pendingExamTitles, now) {
+        CampusLogic.pendingExamDisplay(state.exams, state.pendingExamTitles, now)
+    }
+    val tomorrowExtras = remember(state.exams, state.campusActivities, tomorrow) {
+        scheduleExtrasLabel(tomorrow, state.exams, ScheduleLogic.scheduledActivitiesForDate(tomorrow, state.campusActivities))
+    }
     val todayActivities = remember(state.campusActivities, today) {
         ScheduleLogic.scheduledActivitiesForDate(today, state.campusActivities)
+    }
+    val todayExtras = remember(upcomingExams, todayActivities, now) {
+        scheduleExtrasLabel(today, upcomingExams, todayActivities, now)
     }
     val firstMonday = remember(state.settings.firstWeekMonday) {
         runCatching { LocalDate.parse(state.settings.firstWeekMonday) }.getOrNull()
@@ -132,33 +132,31 @@ fun TodayScreen(
         ScheduleLogic.semesterProgress(liveCurrentWeek, state.settings.totalWeeks)
     }
     val weekLabel = semesterProgress.statusLabel
-    val overrideLabel = when (todayPlan.dayOverride?.type) {
-        DayOverrideType.SKIP -> "$weekLabel · 放假"
-        DayOverrideType.MAKEUP -> "$weekLabel · 补${weekdayName(todayPlan.dayOverride.targetWeekday)}"
-        null -> weekLabel
-    }
+    val skipped = todayPlan.dayOverride?.type == DayOverrideType.SKIP
+    val compactHeader = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 340
     val headlineText = when (todayPlan.dayOverride?.type) {
         DayOverrideType.SKIP -> "${today.monthValue}月${today.dayOfMonth}日，放假停课"
         DayOverrideType.MAKEUP -> "${today.monthValue}月${today.dayOfMonth}日，调休补${weekdayName(todayPlan.dayOverride.targetWeekday)} · ${
             if (occurrences.isEmpty()) "无课" else "${occurrences.size} 节"
         }"
-        null -> "${today.monthValue}月${today.dayOfMonth}日，${if (occurrences.isEmpty()) "留一点空白" else "有 ${occurrences.size} 节课"}"
+        null -> "${today.monthValue}月${today.dayOfMonth}日 · ${if (occurrences.isEmpty()) "无课" else "${occurrences.size} 节课"}"
     }
 
     LazyColumn(
+        state = rememberTabListState(tabReselect),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        item(key = "today-header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Column(Modifier.weight(1f)) {
-                    Eyebrow("TODAY · ${weekdayName(today.dayOfWeek.value)}", overrideLabel)
+                    Eyebrow(if (compactHeader) weekdayName(today.dayOfWeek.value) else "TODAY · ${weekdayName(today.dayOfWeek.value)}", weekLabel)
                     Spacer(Modifier.height(5.dp))
-                    Text(headlineText, style = MaterialTheme.typography.headlineSmall)
+                    Text(headlineText, style = if (compactHeader) MaterialTheme.typography.titleLarge else MaterialTheme.typography.headlineSmall)
                 }
                 FilledTonalButton(
                     onClick = onOpenPayCode,
@@ -170,43 +168,62 @@ fun TodayScreen(
                 }
             }
         }
-        todayPlan.dayOverride?.let { ov ->
-            item {
-                TodayOverrideBanner(ov, today, onManageOverrides)
+        todayPlan.dayOverride?.takeIf { it.type == DayOverrideType.MAKEUP }?.let { ov ->
+            item(key = "today-override") {
+                TodayMakeupBanner(ov, today, onManageOverrides)
             }
         }
-        if (!state.loading && state.courses.isEmpty()) {
-            item {
-                FirstLaunchEmptyScheduleCard(
-                    onImportPortal = onImportScheduleGuided,
-                    onAddManual = { onEditCourse(null) }
-                )
-            }
-        } else {
-            item {
-                FocusCard(focus, todayPlan, now, onCourseOccurrence, onShowWeek)
+        val showEmpty = !state.loading && state.courses.isEmpty()
+        if (!showEmpty || skipped) {
+            item(key = "today-focus") {
+                FocusCard(focus, todayPlan, now, todayExtras, onCourseOccurrence, onShowWeek, onManageOverrides)
             }
         }
-        if (upcomingExams.isNotEmpty()) {
-            item {
+        // An exam or activity on an otherwise empty timetable takes priority over setup help.
+        fun emptySchedule() = item(key = "today-empty") {
+            FirstLaunchEmptyScheduleCard(
+                onImportPortal = onImportScheduleGuided,
+                onAddManual = { onEditCourse(null) }
+            )
+        }
+        if (showEmpty && todayExtras.isEmpty()) emptySchedule()
+        if (upcomingExams.isNotEmpty() || state.pendingExamTitles.isNotEmpty()) {
+            item(key = "today-exams") {
                 UpcomingExamsCard(
                     exams = upcomingExams,
+                    pending = pending.pendingTitles,
+                    review = pending.reviewTitles,
                     now = now,
-                    onEditExam = onEditExam
+                    onEditExam = onEditExam,
+                    onShowExams = onShowExams
                 )
             }
         }
         if (todayActivities.isNotEmpty()) {
-            item {
+            item(key = "today-activities") {
                 TodayCampusActivitiesCard(
                     activities = todayActivities,
+                    now = now,
                     state = state,
                     onEditActivity = onEditActivity
                 )
             }
         }
+        if (showEmpty && todayExtras.isNotEmpty()) emptySchedule()
+        if (occurrences.isNotEmpty()) {
+            item(key = "today-timeline") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("今日时间线", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onShowWeek) { Text("看本周") }
+                }
+            }
+            items(occurrences, key = { "session:${it.session.id}" }) { item ->
+                TodayTimelineItem(item, today, now, onCourseOccurrence)
+            }
+        }
         if (onlineStatuses.isNotEmpty()) {
-            item {
+            item(key = "today-online") {
                 OnlineCoursesTodayCard(
                     items = onlineStatuses,
                     currentWeek = liveCurrentWeek.coerceAtLeast(1),
@@ -216,7 +233,7 @@ fun TodayScreen(
             }
         }
         if (activeTodos.isNotEmpty()) {
-            item {
+            item(key = "today-todos") {
                 CourseTodosTodayCard(
                     items = activeTodos,
                     onToggleTodo = onToggleCourseTodo,
@@ -224,24 +241,12 @@ fun TodayScreen(
                 )
             }
         }
-        if (occurrences.isNotEmpty()) {
-            item {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("今日时间线", style = MaterialTheme.typography.titleMedium)
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = onShowWeek) { Text("看本周") }
-                }
-            }
-            items(occurrences, key = { it.session.id }) { item ->
-                TodayTimelineItem(item, today, now, onCourseOccurrence)
+        if (state.courses.isNotEmpty() || tomorrowExtras.isNotEmpty()) {
+            item(key = "today-tomorrow") {
+                TomorrowPreviewCard(tomorrow, tomorrowPlan, tomorrowOccurrences, tomorrowExtras, onCourseOccurrence)
             }
         }
-        if (state.courses.isNotEmpty() || state.exams.isNotEmpty()) {
-            item {
-                TomorrowPreviewCard(tomorrow, tomorrowPlan, tomorrowOccurrences, onCourseOccurrence)
-            }
-        }
-        item {
+        item(key = "today-shortcuts") {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -266,6 +271,7 @@ fun TodayScreen(
 @Composable
 private fun TodayCampusActivitiesCard(
     activities: List<CampusActivityEntity>,
+    now: LocalDateTime,
     state: UiState,
     onEditActivity: (CampusActivityEntity) -> Unit
 ) {
@@ -281,7 +287,9 @@ private fun TodayCampusActivitiesCard(
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSecondaryContainer
             )
-            activities.forEachIndexed { idx, act ->
+            var showAll by rememberSaveable { mutableStateOf(false) }
+            val preview = remember(activities, now) { ScheduleLogic.todayActivityPreview(activities, now) }
+            (if (showAll) activities else preview).forEachIndexed { idx, act ->
                 if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 val conflicts = remember(
                     act,
@@ -337,6 +345,11 @@ private fun TodayCampusActivitiesCard(
                     }
                 }
             }
+            if (activities.size > 3) {
+                TextButton(onClick = { showAll = !showAll }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (showAll) "收起" else "展开其余 ${activities.size - preview.size} 项")
+                }
+            }
         }
     }
 }
@@ -374,21 +387,31 @@ private fun FirstLaunchEmptyScheduleCard(
     }
 }
 
+/** Callers supply partitionExams' upcoming list for today, and the full list for tomorrow. */
+internal fun scheduleExtrasLabel(
+    date: LocalDate, exams: List<ExamEntity>, activitiesOnDate: List<CampusActivityEntity>,
+    now: LocalDateTime? = null
+): String {
+    val dateText = date.toString()
+    val examCount = exams.count { it.date == dateText }
+    val activityCount = if (now == null) activitiesOnDate.size else activitiesOnDate.count { activity ->
+        SecondClassLogic.parseActivityWindow(activity)?.let { it.end.atDate(it.date) > now } == true
+    }
+    return buildList {
+        if (examCount > 0) add("$examCount 场考试")
+        if (activityCount > 0) add("$activityCount 项校园活动")
+    }.joinToString(" · ")
+}
+
 @Composable
-private fun TodayOverrideBanner(
+private fun TodayMakeupBanner(
     override: DayOverrideEntity,
     today: LocalDate,
     onManage: (LocalDate?) -> Unit
 ) {
-    val text = when (override.type) {
-        DayOverrideType.SKIP -> buildString {
-            append("今日已设为放假停课")
-            if (override.note.isNotBlank()) append("（${override.note}）")
-        }
-        DayOverrideType.MAKEUP -> buildString {
-            append("今日按第 ${override.targetWeek} 周 ${weekdayName(override.targetWeekday)} 课表上课")
-            if (override.note.isNotBlank()) append(" · ${override.note}")
-        }
+    val text = buildString {
+        append("按第 ${override.targetWeek} 周 ${weekdayName(override.targetWeekday)} 课表上课")
+        if (override.note.isNotBlank()) append(" · ${override.note}")
     }
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = LocalCardAlpha.current),
@@ -413,9 +436,13 @@ private fun TodayOverrideBanner(
 @Composable
 private fun UpcomingExamsCard(
     exams: List<ExamEntity>,
+    pending: List<String>,
+    review: List<String>,
     now: LocalDateTime,
-    onEditExam: (ExamEntity?) -> Unit
+    onEditExam: (ExamEntity?) -> Unit,
+    onShowExams: () -> Unit
 ) {
+    val compact = LocalConfiguration.current.screenWidthDp / LocalDensity.current.fontScale < 340
     Surface(
         color = MaterialTheme.colorScheme.surface.copy(alpha = LocalCardAlpha.current),
         shape = RoundedCornerShape(18.dp),
@@ -424,13 +451,14 @@ private fun UpcomingExamsCard(
         Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Eyebrow("EXAMS · ${exams.size} 场待考")
+                    Eyebrow(examCountLabel(exams.size, pending.size))
                     Spacer(Modifier.height(2.dp))
                     Text("考试倒计时", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 }
                 TextButton(onClick = { onEditExam(null) }) { Text("添加") }
             }
 
+            PendingExamNotice(review)
             val visible = exams.take(3)
             visible.forEachIndexed { index, exam ->
                 if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
@@ -458,8 +486,9 @@ private fun UpcomingExamsCard(
                             exam.location.ifBlank { "考场待填写" }
                         ).joinToString(" · ")
                         Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (compact) Text(countdown, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     }
-                    Surface(
+                    if (!compact) Surface(
                         color = MaterialTheme.colorScheme.primaryContainer,
                         shape = RoundedCornerShape(10.dp)
                     ) {
@@ -473,12 +502,14 @@ private fun UpcomingExamsCard(
                 }
             }
 
-            if (exams.size > 3) {
-                Text(
-                    "还有 ${exams.size - 3} 场后续考试，可在「我的 → 考试倒计时」查看全部",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            val visiblePending = pending.take((3 - visible.size).coerceAtLeast(1))
+            visiblePending.forEachIndexed { index, title ->
+                if (visible.isNotEmpty() || index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+                PendingExamRow(title)
+            }
+            val hidden = exams.size - visible.size + pending.size - visiblePending.size
+            TextButton(onClick = onShowExams, modifier = Modifier.fillMaxWidth()) {
+                Text(if (hidden > 0) "查看全部考试（另有 $hidden 场）" else "查看全部考试")
             }
         }
     }
@@ -508,7 +539,8 @@ private fun OnlineCoursesTodayCard(
                 }
             }
 
-            items.forEachIndexed { index, status ->
+            var showAll by rememberSaveable { mutableStateOf(false) }
+            (if (showAll) items else items.take(3)).forEachIndexed { index, status ->
                 if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
                 val course = status.course
                 val startDate = firstWeekMonday?.plusWeeks((course.startWeek - 1).toLong())
@@ -586,6 +618,11 @@ private fun OnlineCoursesTodayCard(
                     }
                 }
             }
+            if (items.size > 3) {
+                TextButton(onClick = { showAll = !showAll }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (showAll) "收起" else "展开其余 ${items.size - 3} 项")
+                }
+            }
         }
     }
 }
@@ -595,6 +632,7 @@ private fun TomorrowPreviewCard(
     tomorrow: LocalDate,
     tomorrowPlan: DaySchedulePlan,
     occurrences: List<ClassOccurrence>,
+    extras: String,
     onCourseOccurrence: (CourseEntity, SessionEntity, LocalDate) -> Unit
 ) {
     val trailing = when (tomorrowPlan.dayOverride?.type) {
@@ -622,14 +660,11 @@ private fun TomorrowPreviewCard(
             Eyebrow("TOMORROW · ${weekdayName(tomorrow.dayOfWeek.value)}", trailing)
             if (tomorrowPlan.dayOverride?.type == DayOverrideType.SKIP) {
                 Text("明天放假停课", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text(
-                    tomorrowPlan.dayOverride.note.ifBlank { "可以放心安排自由时间。" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                tomorrowPlan.dayOverride.note.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             } else if (occurrences.isEmpty()) {
                 Text("明天没有课", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                Text("可以放心安排自由时间。", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
                 val first = occurrences.first()
                 val locText = if (first.hasLocationOverride) "临时·${first.effectiveLocation}" else first.effectiveLocation.ifBlank { "地点待填写" }
@@ -644,6 +679,9 @@ private fun TomorrowPreviewCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+            if (extras.isNotEmpty()) {
+                Text("明天另有 $extras", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+            }
         }
     }
 }
@@ -653,8 +691,10 @@ private fun FocusCard(
     focus: ClassOccurrence?,
     todayPlan: DaySchedulePlan,
     now: LocalDateTime,
+    todayExtras: String,
     onCourseOccurrence: (CourseEntity, SessionEntity, LocalDate) -> Unit,
-    onShowWeek: () -> Unit
+    onShowWeek: () -> Unit,
+    onManageOverrides: (LocalDate?) -> Unit
 ) {
     val total = todayPlan.occurrences.size
     Surface(
@@ -663,27 +703,30 @@ private fun FocusCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         if (focus == null) {
-            val isSkipped = todayPlan.dayOverride?.type == DayOverrideType.SKIP
-            Column(Modifier.padding(22.dp)) {
+            val holiday = todayPlan.dayOverride?.takeIf { it.type == DayOverrideType.SKIP }
+            Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
                     when {
-                        isSkipped -> "今天放假休息"
+                        holiday != null && todayExtras.isNotEmpty() -> "今天还有 $todayExtras"
+                        holiday != null -> "今天放假休息"
                         total == 0 -> "今天没有课"
                         else -> "今天的课结束了"
                     },
                     style = MaterialTheme.typography.titleLarge
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    when {
-                        isSkipped -> todayPlan.dayOverride?.note?.takeIf { it.isNotBlank() } ?: "今日已设为放假停课，不会发送上课提醒。"
-                        total == 0 -> "可以去周课表看看后面的安排。"
-                        else -> "今天共 $total 节，下一次打开时会自动更新。"
-                    },
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                TextButton(onClick = onShowWeek, modifier = Modifier.padding(top = 8.dp)) { Text("查看本周课表") }
+                if (holiday != null) {
+                    val note = holiday.note.trim().takeIf { it.isNotEmpty() }?.let { "$it · " }.orEmpty()
+                    Text("${note}仅暂停课程和课前提醒", style = MaterialTheme.typography.bodyMedium)
+                } else if (todayExtras.isNotEmpty()) {
+                    Text("今天还有 $todayExtras", style = MaterialTheme.typography.bodyMedium)
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onShowWeek) { Text("查看本周课表") }
+                    if (holiday != null) {
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { onManageOverrides(now.toLocalDate()) }) { Text("调整") }
+                    }
+                }
             }
         } else {
             val today = now.toLocalDate()
@@ -709,7 +752,7 @@ private fun FocusCard(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Spacer(Modifier.height(12.dp))
-                Text(focus.course.name, style = MaterialTheme.typography.displaySmall)
+                Text(focus.course.name, style = if (focus.course.name.length > 10) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.displaySmall)
                 Spacer(Modifier.height(10.dp))
                 Text(
                     "${focus.start}–${focus.end}  ·  $locText",
@@ -717,6 +760,24 @@ private fun FocusCard(
                 )
                 if (focus.course.teacher.isNotBlank()) {
                     Text(focus.course.teacher, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (ongoing) {
+                    val otherActive = todayPlan.occurrences.count { it.start <= now.toLocalTime() && now.toLocalTime() < it.end } - 1
+                    val next = todayPlan.occurrences.firstOrNull { it.start > now.toLocalTime() }
+                    if (otherActive > 0) {
+                        Text("另有 $otherActive 项同时进行，见下方安排", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (next != null) {
+                        val nextRoom = next.effectiveLocation.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        Text(
+                            "下一节  ${next.start}  ${next.course.name}$nextRoom",
+                            modifier = Modifier.fillMaxWidth().clickable(onClickLabel = "查看下一节课") {
+                                onCourseOccurrence(next.course, next.session, today)
+                            }.padding(vertical = 8.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
                 }
             }
         }
@@ -825,7 +886,8 @@ private fun CourseTodosTodayCard(
                     )
                 }
             }
-            items.forEach { item ->
+            var showAll by rememberSaveable { mutableStateOf(false) }
+            (if (showAll) items else items.take(4)).forEach { item ->
                 val todo = item.todo
                 val course = item.course
                 val urgent = item.daysUntilDue != null && item.daysUntilDue <= 1L
@@ -866,6 +928,11 @@ private fun CourseTodosTodayCard(
                             )
                         }
                     }
+                }
+            }
+            if (items.size > 4) {
+                TextButton(onClick = { showAll = !showAll }, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (showAll) "收起" else "展开其余 ${items.size - 4} 项")
                 }
             }
         }

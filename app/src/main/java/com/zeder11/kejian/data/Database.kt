@@ -134,6 +134,9 @@ abstract class ScheduleDao {
     @Query("SELECT * FROM session_exceptions ORDER BY date, sessionId")
     abstract suspend fun getSessionExceptionsOnce(): List<SessionExceptionEntity>
 
+    @Query("SELECT * FROM session_exceptions WHERE date = :date AND sessionId = :sessionId")
+    abstract suspend fun getSessionException(date: String, sessionId: String): SessionExceptionEntity?
+
     @Query("SELECT * FROM exams ORDER BY date, startTime, title COLLATE LOCALIZED")
     abstract suspend fun getExamsOnce(): List<ExamEntity>
 
@@ -265,11 +268,20 @@ abstract class ScheduleDao {
     @Query("DELETE FROM day_overrides WHERE date = :date")
     abstract suspend fun deleteDayOverride(date: String)
 
+    @Transaction
+    open suspend fun applyDayOverrides(rows: List<DayOverrideEntity>, removeDate: String?) {
+        if (rows.isNotEmpty()) upsertDayOverrides(rows)
+        if (removeDate != null) deleteDayOverride(removeDate)
+    }
+
     @Query("DELETE FROM session_exceptions WHERE date = :date AND sessionId = :sessionId")
     abstract suspend fun deleteSessionException(date: String, sessionId: String)
 
     @Query("DELETE FROM exams WHERE id = :id")
     abstract suspend fun deleteExam(id: String)
+
+    @Query("UPDATE grades SET includedInGpa = :included WHERE id = :id AND includedInGpa != :included")
+    abstract suspend fun setGradeIncludedInGpa(id: String, included: Boolean): Int
 
     @Query("DELETE FROM grades WHERE id = :id")
     abstract suspend fun deleteGrade(id: String)

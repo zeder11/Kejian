@@ -67,6 +67,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.zeder11.kejian.data.ArchivedSemesterEntity
 import com.zeder11.kejian.data.ArchivedSemesterPayload
 import com.zeder11.kejian.data.BackupArchiveRestoreMode
+import com.zeder11.kejian.data.BackupCodec
 import com.zeder11.kejian.data.BackupImportPreview
 import com.zeder11.kejian.data.BackupSecondClassRestoreMode
 import com.zeder11.kejian.data.CourseKind
@@ -104,7 +105,8 @@ internal fun StartNewSemesterDialog(
     message: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val hasActiveScheduleData = state.courses.isNotEmpty() || state.exams.isNotEmpty() || state.courseTodos.isNotEmpty()
+    val hasActiveScheduleData = state.courses.isNotEmpty() || state.exams.isNotEmpty() ||
+        state.courseTodos.isNotEmpty() || state.dayOverrides.isNotEmpty() || state.sessionExceptions.isNotEmpty()
     var archiveCurrent by remember { mutableStateOf(hasActiveScheduleData) }
     var archiveName by remember { mutableStateOf(suggestArchiveSemesterName(state.settings.firstWeekMonday)) }
 
@@ -186,7 +188,7 @@ internal fun StartNewSemesterDialog(
                         Column(Modifier.weight(1f)) {
                             Text("切换前自动归档当前学期", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Text(
-                                "归档当前 ${state.courses.size} 门课、${state.exams.size} 场考试、${state.courseTodos.size} 条待办",
+                                "当前有 ${state.courses.size} 门课、${state.exams.size} 场考试、${state.courseTodos.size} 条待办、${state.dayOverrides.size} 条调休、${state.sessionExceptions.size} 条单次调整",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -317,9 +319,9 @@ internal fun StartNewSemesterDialog(
                             Text("1. 旧学期处理", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                             Text(
                                 if (archiveCurrent) {
-                                    "归档保存为「${archiveName.trim()}」（${state.courses.size} 门课 · ${state.sessions.size} 个时段 · ${state.exams.size} 场考试 · ${state.courseTodos.size} 条待办 · ${state.dayOverrides.size} 条调休）"
+                                    "归档保存为「${archiveName.trim()}」（${state.courses.size} 门课 · ${state.sessions.size} 个时段 · ${state.exams.size} 场考试 · ${state.courseTodos.size} 条待办 · ${state.dayOverrides.size} 条调休 · ${state.sessionExceptions.size} 条单次调整）"
                                 } else {
-                                    "不保存旧学期归档（将直接清空当前课表、考试和待办）"
+                                    "不归档。将清空当前课表、考试、待办、${state.dayOverrides.size} 条调休和 ${state.sessionExceptions.size} 条单次调整。"
                                 },
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -733,9 +735,43 @@ internal fun ArchivedSemesterViewerDialog(
     }
 }
 
+/** Missing sections would be cleared together by the repository's replace operation. */
+internal data class SecondClassRestorePreview(
+    val defaultMode: BackupSecondClassRestoreMode,
+    val warning: String? = null
+)
+
+internal fun BackupImportPreview.secondClassRestorePreview(): SecondClassRestorePreview {
+    val missing = buildList {
+        if (backup.secondClassConfig == null) {
+            add(
+                if (localHasSecondClassSummary) "缺少二课配置，覆盖会重置培养方案并清除本机学分汇总。"
+                else "缺少二课配置，覆盖会重置本机培养方案。"
+            )
+        }
+        if (backup.secondClassRecords == null) {
+            add(
+                if (localSecondClassRecordCount > 0) "缺少二课记录，覆盖会清空本机的 $localSecondClassRecordCount 条二课记录。"
+                else "缺少二课记录，无法确认备份中的记录数量。"
+            )
+        }
+        if (backup.campusActivities == null) {
+            add(
+                if (localCampusActivityCount > 0) "缺少校园活动，覆盖会清空本机的 $localCampusActivityCount 项校园活动。"
+                else "缺少校园活动，无法确认备份中的活动数量。"
+            )
+        }
+    }
+    return SecondClassRestorePreview(
+        BackupCodec.defaultSecondClassRestoreMode(backup),
+        missing.takeIf { it.size in 1..2 }?.joinToString("\n")
+    )
+}
+
 @Composable
 internal fun BackupImportPreviewDialog(
     preview: BackupImportPreview,
+    writing: BackupRestoreState.Writing? = null,
     onDismiss: () -> Unit,
     onConfirm: (BackupArchiveRestoreMode, BackupSecondClassRestoreMode) -> Unit
 ) {
@@ -748,22 +784,14 @@ internal fun BackupImportPreviewDialog(
     }
     var selectedMode by remember(preview) {
         mutableStateOf(
-            if (backupArchives.isEmpty()) BackupArchiveRestoreMode.KEEP_LOCAL
+            writing?.archiveMode ?: if (backupArchives.isEmpty()) BackupArchiveRestoreMode.KEEP_LOCAL
             else BackupArchiveRestoreMode.MERGE_BY_ID
         )
     }
-    val hasSecondClassInBackup = remember(backup) {
-        backup.secondClassConfig != null ||
-            backup.secondClassRecords != null ||
-            backup.campusActivities != null
-    }
-    var selectedSecondClassMode by remember(preview) {
-        mutableStateOf(
-            if (hasSecondClassInBackup) BackupSecondClassRestoreMode.REPLACE_WITH_BACKUP
-            else BackupSecondClassRestoreMode.KEEP_LOCAL
-        )
-    }
-    var busy by remember { mutableStateOf(false) }
+    val secondClassPreview = remember(preview) { preview.secondClassRestorePreview() }
+    val incomplete = secondClassPreview.warning
+    var selectedSecondClassMode by remember(preview) { mutableStateOf(writing?.secondClassMode ?: secondClassPreview.defaultMode) }
+    var busy by remember(preview) { mutableStateOf(writing != null) }
 
     AlertDialog(
         onDismissRequest = { if (!busy) onDismiss() },
@@ -801,6 +829,23 @@ internal fun BackupImportPreviewDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
+                if (incomplete != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("二课数据不完整", style = MaterialTheme.typography.titleSmall)
+                            Text(incomplete, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "本次保留本机全部二课数据和校园活动，跳过备份中的二课部分。其他数据按所选方式恢复。",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
                 HorizontalDivider()
                 Text("历史学期档案处理", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
 
@@ -895,15 +940,17 @@ internal fun BackupImportPreviewDialog(
                     }
                 }
 
-                HorizontalDivider()
-                Text("第二课堂与校园活动", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                if (!hasSecondClassInBackup) {
+                if (incomplete == null) {
+                    HorizontalDivider()
+                    Text("第二课堂与校园活动", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                if (incomplete == null && secondClassPreview.defaultMode == BackupSecondClassRestoreMode.KEEP_LOCAL) {
                     Text(
                         "该备份（v${backup.schemaVersion}）不含第二课堂数据，本机现有的二课学分、记录和校园活动将默认原样保留。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else {
+                } else if (incomplete == null) {
                     val backupRecordCount = backup.secondClassRecords?.size ?: 0
                     val backupActivityCount = backup.campusActivities?.size ?: 0
                     val backupHasSummary = backup.secondClassConfig?.summary != null
@@ -943,10 +990,15 @@ internal fun BackupImportPreviewDialog(
             Button(
                 enabled = !busy,
                 onClick = {
+                    if (busy) return@Button
                     busy = true
                     onConfirm(selectedMode, selectedSecondClassMode)
                 }
-            ) { Text("确认恢复") }
+            ) { Text(when {
+                busy -> "正在恢复…"
+                incomplete == null -> "确认恢复"
+                else -> "保留本机二课，恢复其他数据"
+            }) }
         },
         dismissButton = {
             TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") }

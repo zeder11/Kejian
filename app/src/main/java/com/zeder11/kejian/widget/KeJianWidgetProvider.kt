@@ -37,14 +37,16 @@ class KeJianWidgetProvider : AppWidgetProvider() {
     }
 
     companion object {
-        suspend fun updateAll(context: Context) = withContext(Dispatchers.IO) {
+        suspend fun updateAll(context: Context, strict: Boolean = false) = withContext(Dispatchers.IO) {
+            var failure: Exception? = null
             val manager = AppWidgetManager.getInstance(context)
             suspend fun runIsolated(block: suspend () -> Unit) {
                 try {
                     block()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Throwable) {
+                } catch (e: Exception) {
+                    if (failure == null) failure = e
                 }
             }
             runIsolated {
@@ -59,6 +61,8 @@ class KeJianWidgetProvider : AppWidgetProvider() {
                 val gridIds = manager.getAppWidgetIds(ComponentName(context, WeekGridWidgetProvider::class.java))
                 if (gridIds.isNotEmpty()) WeekGridWidgetProvider.updateWidgets(context, manager, gridIds)
             }
+            if (strict) failure?.let { throw it }
+            Unit
         }
 
         private suspend fun updateWidgets(context: Context, manager: AppWidgetManager, widgetIds: IntArray) {
@@ -169,9 +173,7 @@ class KeJianWidgetProvider : AppWidgetProvider() {
                 badge = if (examOngoing) "考试中" else "今日考试"
                 title = exam.title
                 meta = "${exam.startTime}–${exam.endTime} · ${exam.location.ifBlank { "考场待填写" }}"
-                preview = when {
-                    focus != null -> "今日课程：${focus.start} ${focus.course.name}"
-                    focusActivity != null -> "今日活动：${focusActivity.startTime.orEmpty()} ${focusActivity.title}"
+                preview = widgetFollowUp(now, todayOccs, todayActivities, upcomingExams, featuredExamId = exam.id) ?: when {
                     tomorrowOccs.isNotEmpty() -> "明天 ${tomorrowOccs.size} 节 · 首节 ${tomorrowOccs.first().start}"
                     tomorrowActivities.isNotEmpty() -> "明天活动：${tomorrowActivities.first().startTime.orEmpty()} ${tomorrowActivities.first().title}"
                     else -> exam.note.ifBlank { "带齐证件，祝考试顺利" }
@@ -184,19 +186,7 @@ class KeJianWidgetProvider : AppWidgetProvider() {
                 title = act.title
                 val loc = act.location.ifBlank { act.category.label }
                 meta = "${act.startTime.orEmpty()}–${act.endTime.orEmpty()} · $loc"
-                val actIdx = todayActivities.indexOf(act)
-                val nextActivity = todayActivities.getOrNull(actIdx + 1)
-                preview = when {
-                    focus != null && nextActivity != null -> {
-                        val nextActStart = runCatching { LocalTime.parse(nextActivity.startTime.orEmpty()) }.getOrNull()
-                        if (nextActStart != null && nextActStart.isBefore(focus.start)) {
-                            "之后 ${nextActivity.startTime.orEmpty()} ${nextActivity.title}"
-                        } else {
-                            "之后 ${focus.start} ${focus.course.name}"
-                        }
-                    }
-                    focus != null -> "之后 ${focus.start} ${focus.course.name}"
-                    nextActivity != null -> "之后 ${nextActivity.startTime.orEmpty()} ${nextActivity.title}"
+                preview = widgetFollowUp(now, todayOccs, todayActivities, upcomingExams, featuredActivityId = act.id) ?: when {
                     upcomingExamHint != null -> "今日活动 · 考试：$upcomingExamHint"
                     lowElectricityHint != null -> "今日活动 · $lowElectricityHint"
                     tomorrowOccs.isNotEmpty() -> "明日 ${tomorrowOccs.size} 节 · 首节 ${tomorrowOccs.first().start} ${tomorrowOccs.first().course.name}"
@@ -241,14 +231,10 @@ class KeJianWidgetProvider : AppWidgetProvider() {
                 val ongoing = !now.isBefore(startAt) && now.isBefore(endAt)
                 badge = if (ongoing) "正在上课" else "下一节"
                 title = focus.course.name
-                val loc = focus.effectiveLocation.ifBlank { "地点待填写" }
+                val loc = if (focus.hasLocationOverride) "临时·${focus.effectiveLocation}"
+                    else focus.effectiveLocation.ifBlank { "地点待填写" }
                 meta = "${focus.start}–${focus.end} · $loc"
-                val focusIdx = todayOccs.indexOf(focus)
-                val remaining = (todayOccs.size - focusIdx - 1).coerceAtLeast(0)
-                val afterFocus = todayOccs.getOrNull(focusIdx + 1)
-                preview = when {
-                    afterFocus != null -> "之后 ${afterFocus.start} ${afterFocus.course.name}（今天还剩 $remaining 节）"
-                    focusActivity != null -> "之后 ${focusActivity.startTime.orEmpty()} 活动·${focusActivity.title}"
+                preview = widgetFollowUp(now, todayOccs, todayActivities, upcomingExams, featuredSessionId = focus.session.id) ?: when {
                     upcomingExamHint != null -> "今日最后一节 · 考试：$upcomingExamHint"
                     lowElectricityHint != null -> "今日最后一节 · $lowElectricityHint"
                     tomorrowOccs.isNotEmpty() -> "今日最后一节 · 明天 ${tomorrowOccs.size} 节"

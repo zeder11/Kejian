@@ -1,5 +1,7 @@
 package com.zeder11.kejian.ui
 
+import com.zeder11.kejian.data.CampusActivityEntity
+import com.zeder11.kejian.data.CampusActivityStatus
 import com.zeder11.kejian.data.CourseEntity
 import com.zeder11.kejian.data.CourseKind
 import com.zeder11.kejian.data.DayOverrideEntity
@@ -111,6 +113,56 @@ class WeekScheduleImageExporterTest {
             includeWeekend = false
         )
         assertFalse(quietWeekend.hasWeekendActivity)
+    }
+
+    @Test
+    fun fiveDayImageExcludesWeekendEventsButRetainsFullWeekForWarning() {
+        val monday = LocalDate.of(2026, 12, 28)
+        fun exam(day: Long, title: String) = ExamEntity(
+            id = title, title = title, date = monday.plusDays(day).toString(),
+            startTime = "08:00", endTime = "10:00", location = "考场$day"
+        )
+        fun activity(day: Long, title: String) = CampusActivityEntity(
+            id = title, title = title, date = " ${monday.plusDays(day)} ",
+            startTime = "14:00", endTime = "15:00", location = "会场$day"
+        )
+        val snapshot = WeekShareSnapshot(
+            title = "跨年课表", week = 1, totalWeeks = 20, monday = monday,
+            settings = SemesterSettings(monday.toString()),
+            courses = listOf(CourseEntity(name = "在线自习", kind = CourseKind.ONLINE)),
+            sessions = emptyList(), dayOverrides = emptyList(), sessionExceptions = emptyList(),
+            exams = listOf(exam(4, "周五测验"), exam(5, "周六测验"), exam(7, "下周测验")),
+            campusActivities = listOf(
+                activity(0, "周一活动"), activity(6, "周日活动"), activity(7, "下周活动"),
+                activity(5, "已取消").copy(schoolStatus = CampusActivityStatus.CANCELLED),
+                activity(2, "不在课表").copy(showInSchedule = false)
+            )
+        )
+        val grid5 = WeekScheduleImageExporter.computeWeekGridData(snapshot, includeWeekend = false)
+        val grid7 = WeekScheduleImageExporter.computeWeekGridData(snapshot, includeWeekend = true)
+        assertTrue(grid5.hasWeekendActivity)
+        assertEquals(grid7.weekExams, grid5.weekExams)
+        assertEquals(grid7.weekActivities, grid5.weekActivities)
+        assertEquals(listOf("周日活动"), grid5.activitiesByDate.getValue("2027-01-03").map { it.title })
+        val expectedWeekdays = listOf(
+            "考试 · 1/1 08:00–10:00  周五测验  @ 考场4",
+            "活动 · 12/28 14:00–15:00  周一活动  @ 会场0",
+            "本周线上课：在线自习",
+            "课程补充"
+        )
+        assertEquals(expectedWeekdays, WeekScheduleImageExporter.buildFooterLines(grid5, listOf("课程补充")))
+        val expectedWeek = expectedWeekdays.toMutableList().apply {
+            add(1, "考试 · 1/2 08:00–10:00  周六测验  @ 考场5")
+            add(3, "活动 · 1/3 14:00–15:00  周日活动  @ 会场6")
+        }
+        assertEquals(expectedWeek, WeekScheduleImageExporter.buildFooterLines(grid7, listOf("课程补充")))
+        val onlyWeekend = snapshot.copy(
+            courses = emptyList(), exams = listOf(exam(5, "周六测验")), campusActivities = listOf(activity(6, "周日活动"))
+        )
+        val hidden = WeekScheduleImageExporter.computeWeekGridData(onlyWeekend, includeWeekend = false)
+        assertTrue(hidden.hasWeekendActivity)
+        assertFalse(hidden.hasAnyTags)
+        assertTrue(WeekScheduleImageExporter.buildFooterLines(hidden, emptyList()).isEmpty())
     }
 
     @Test
